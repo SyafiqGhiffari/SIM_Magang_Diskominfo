@@ -28,14 +28,14 @@ type MateriPembelajaran struct {
 
 	TipeMedia string `gorm:"type:varchar(50);default:'dokumen'" json:"tipe_media"` // "dokumen" | "video" | "tautan" | "slide"
 
-	MentorID *uint          `gorm:"index" json:"mentor_id"`
-	Mentor   *UserManajemen `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
+	MentorID *uint `gorm:"index" json:"mentor_id"`
+	Mentor   *User `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
 
-	DibuatOlehID *uint          `json:"dibuat_oleh_id"`
-	DibuatOleh   *UserManajemen `gorm:"foreignKey:DibuatOlehID" json:"dibuat_oleh,omitempty"`
+	DibuatOlehID *uint `json:"dibuat_oleh_id"`
+	DibuatOleh   *User `gorm:"foreignKey:DibuatOlehID" json:"dibuat_oleh,omitempty"`
 
 	// Relasi many-to-many untuk peserta bimbingan yang terpilih jika TargetPeserta = 'spesifik'
-	PesertaAkses []UserManajemen `gorm:"many2many:materi_peserta_akses;joinForeignKey:materi_id;joinReferences:peserta_id" json:"peserta_akses,omitempty"`
+	PesertaAkses []User `gorm:"many2many:materi_peserta_akses;joinForeignKey:materi_id;joinReferences:peserta_id" json:"peserta_akses,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -50,8 +50,8 @@ type KategoriMateri struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
 	Nama      string         `gorm:"type:varchar(100);not null;index" json:"nama"`
 	Deskripsi string         `gorm:"type:text" json:"deskripsi"`
-	MentorID  *uint          `gorm:"index" json:"mentor_id"`
-	Mentor    *UserManajemen `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
+	MentorID  *uint     `gorm:"index" json:"mentor_id"`
+	Mentor    *User     `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 }

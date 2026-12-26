@@ -58,6 +58,7 @@ type ItemLaporanPesertaResp struct {
 	NilaiAkhirAngka       *float64   `json:"nilai_akhir_angka"`
 	IndeksNilaiAkhir      *string    `json:"indeks_nilai_akhir"`
 	StatusPenilaian       string     `json:"status_penilaian"`
+	utils.TeamMeta
 }
 
 // ==============================================================================
@@ -75,7 +76,7 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 	}
 
 	var pendaftaranList []models.PendaftaranMagang
-	if err := config.DB.Preload("AkunPeserta").
+	if err := config.DB.Preload("User").
 		Where("mentor_id = ? AND status_pendaftaran = 'diterima'", mentorID).
 		Order("id DESC").
 		Find(&pendaftaranList).Error; err != nil {
@@ -83,6 +84,7 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 		return
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	items := make([]ItemLaporanPesertaResp, 0, len(pendaftaranList))
 
 	totalPeserta := len(pendaftaranList)
@@ -102,24 +104,29 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 		}
 
 		foto := p.FilePasFoto
+		statusAkun := "aktif"
 		statusMagang := "aktif"
 		email := p.Email
 		hp := p.NomorHP
 
-		if p.AkunPeserta != nil {
-			if p.AkunPeserta.FotoProfil != "" {
-				foto = p.AkunPeserta.FotoProfil
+		if p.User.ID > 0 {
+			if p.User.FotoProfil != "" {
+				foto = p.User.FotoProfil
 			}
-			if p.AkunPeserta.StatusMagang != "" {
-				statusMagang = p.AkunPeserta.StatusMagang
+			if p.User.StatusAkun != "" {
+				statusAkun = p.User.StatusAkun
 			}
-			if p.AkunPeserta.Email != "" {
-				email = p.AkunPeserta.Email
+			if p.User.StatusMagang != "" {
+				statusMagang = p.User.StatusMagang
 			}
-			if p.AkunPeserta.NoHp != "" {
-				hp = p.AkunPeserta.NoHp
+			if p.User.Email != "" {
+				email = p.User.Email
+			}
+			if p.User.NoHp != "" {
+				hp = p.User.NoHp
 			}
 		}
+		statusMagang = utils.StatusMagangEfektif(p.TanggalSelesai, statusAkun, statusMagang, utils.TanggalHariIni())
 
 		// Ambil status penilaian & persetujuan laporan akhir
 		var pen models.PenilaianMagang
@@ -128,8 +135,8 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 		var indeks *string
 		statusPenilaian := "belum_dinilai"
 
-		if p.AkunPesertaID != nil {
-			if errPen := config.DB.Where("peserta_id = ?", *p.AkunPesertaID).First(&pen).Error; errPen == nil {
+		if uid := p.GetUserID(); uid > 0 {
+			if errPen := config.DB.Where("peserta_id = ?", uid).First(&pen).Error; errPen == nil {
 				laporanDisetujui = pen.LaporanAkhirDisetujui
 				nilaiAngka = &pen.NilaiAkhirAngka
 				indeks = &pen.IndeksNilaiAkhir
@@ -164,10 +171,14 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 			menungguReview++
 		}
 
+		var akunPesertaIDPtr *uint
+		if uid := p.GetUserID(); uid > 0 {
+			akunPesertaIDPtr = &uid
+		}
 		item := ItemLaporanPesertaResp{
 			ID:                    p.ID,
 			PendaftaranID:         p.ID,
-			AkunPesertaID:         p.AkunPesertaID,
+			AkunPesertaID:         akunPesertaIDPtr,
 			NamaLengkap:           p.NamaLengkap,
 			Email:                 email,
 			NomorHP:               hp,
@@ -192,6 +203,13 @@ func GetLaporanAkhirMentor(c *gin.Context) {
 			NilaiAkhirAngka:       nilaiAngka,
 			IndeksNilaiAkhir:      indeks,
 			StatusPenilaian:       statusPenilaian,
+		}
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			item.TeamMeta = meta
+		} else if akunPesertaIDPtr != nil {
+			if meta, ok := teamByUser[*akunPesertaIDPtr]; ok {
+				item.TeamMeta = meta
+			}
 		}
 
 		items = append(items, item)
@@ -227,7 +245,7 @@ func VerifikasiLaporanAkhirMentor(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Preload("AkunPeserta").First(&pendaftaran, pendaftaranID).Error; err != nil {
+	if err := config.DB.Preload("User").First(&pendaftaran, pendaftaranID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran peserta tidak ditemukan")
 		return
 	}
@@ -267,9 +285,9 @@ func VerifikasiLaporanAkhirMentor(c *gin.Context) {
 
 	// Validasi Ketat: Jika rapor nilai 4 pilar peserta sudah diterbitkan resmi (status 'final'),
 	// persetujuan laporan akhir terkunci permanen dan tidak dapat ditarik kembali menjadi revisi.
-	if pendaftaran.AkunPesertaID != nil && statusReq == "revisi" {
+	if uid := pendaftaran.GetUserID(); uid > 0 && statusReq == "revisi" {
 		var pen models.PenilaianMagang
-		if errPen := config.DB.Where("peserta_id = ?", *pendaftaran.AkunPesertaID).First(&pen).Error; errPen == nil {
+		if errPen := config.DB.Where("peserta_id = ?", uid).First(&pen).Error; errPen == nil {
 			if pen.StatusPenilaian == "final" {
 				utils.ErrorResponse(c, http.StatusBadRequest, "Verifikasi laporan tidak dapat diubah menjadi revisi karena rapor nilai akhir peserta telah diterbitkan resmi.")
 				return
@@ -287,8 +305,7 @@ func VerifikasiLaporanAkhirMentor(c *gin.Context) {
 
 	// 2. Sinkronkan dengan penilaian_magangs jika peserta memiliki akun
 	laporanDisetujui := (statusReq == "disetujui")
-	if pendaftaran.AkunPesertaID != nil {
-		pesertaID := *pendaftaran.AkunPesertaID
+	if pesertaID := pendaftaran.GetUserID(); pesertaID > 0 {
 		var pen models.PenilaianMagang
 		errPen := config.DB.Where("peserta_id = ?", pesertaID).First(&pen).Error
 
@@ -363,7 +380,7 @@ func VerifikasiLaporanAkhirMentor(c *gin.Context) {
 
 		// 4. Kirim email notifikasi resmi ke peserta
 		var namaMentor string
-		var mUser models.UserManajemen
+		var mUser models.User
 		if errM := config.DB.Select("nama").First(&mUser, mentorID).Error; errM == nil {
 			namaMentor = mUser.Nama
 		}
@@ -421,7 +438,7 @@ func KirimPengingatLaporanMentor(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Preload("AkunPeserta").First(&pendaftaran, pendaftaranID).Error; err != nil {
+	if err := config.DB.Preload("User").First(&pendaftaran, pendaftaranID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran peserta tidak ditemukan")
 		return
 	}
@@ -431,12 +448,11 @@ func KirimPengingatLaporanMentor(c *gin.Context) {
 		return
 	}
 
-	if pendaftaran.AkunPesertaID == nil {
+	pesertaID := pendaftaran.GetUserID()
+	if pesertaID == 0 || pendaftaran.User.Role != "peserta" {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Peserta belum memiliki akun aktif")
 		return
 	}
-
-	pesertaID := *pendaftaran.AkunPesertaID
 
 	notif := models.Notifikasi{
 		TargetRole:   "peserta",
@@ -456,7 +472,7 @@ func KirimPengingatLaporanMentor(c *gin.Context) {
 	}
 
 	// Kirim notifikasi email ke peserta secara asinkron
-	var mentor models.UserManajemen
+	var mentor models.User
 	config.DB.Select("id, nama").First(&mentor, mentorID)
 
 	if pendaftaran.Email != "" {
@@ -486,14 +502,14 @@ func GetLaporanAkhirPeserta(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ?", pesertaID).Order("id desc").First(&pendaftaran).Error; err != nil {
+	if err := config.DB.Where("user_id = ?", pesertaID).Order("id desc").First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran magang tidak ditemukan")
 		return
 	}
 
 	var mentorData gin.H = nil
 	if pendaftaran.MentorID != nil {
-		var mentor models.UserManajemen
+		var mentor models.User
 		if config.DB.First(&mentor, *pendaftaran.MentorID).Error == nil {
 			mentorData = gin.H{
 				"id":          mentor.ID,
@@ -628,9 +644,9 @@ func simpanFileLaporan(c *gin.Context, file *multipart.FileHeader, pesertaID uin
 		return "", errors.New("hanya berkas dengan format PDF yang diperbolehkan")
 	}
 
-	// Maksimal 20 MB
-	if file.Size > 20*1024*1024 {
-		return "", errors.New("ukuran berkas laporan maksimal 20 MB")
+	// Maksimal 2 MB
+	if file.Size > 2*1024*1024 {
+		return "", errors.New("ukuran berkas laporan maksimal 2 MB")
 	}
 
 	uploadDir := filepath.Join("uploads", "laporan-magang", utils.SekarangWIB().Format("2006-01"))
@@ -647,7 +663,7 @@ func simpanFileLaporan(c *gin.Context, file *multipart.FileHeader, pesertaID uin
 }
 
 // [ROLE: PESERTA]
-// UploadLaporanAkhirPeserta menangani pengunggahan berkas PDF naskah laporan akhir magang (maksimal 20 MB) serta pembaruan judul laporan, link luaran proyek, dan catatan pengantar dari peserta.
+// UploadLaporanAkhirPeserta menangani pengunggahan berkas PDF naskah laporan akhir magang (maksimal 2 MB) serta pembaruan judul laporan, link luaran proyek, dan catatan pengantar dari peserta.
 // Endpoint: POST /api/manajemen/peserta/laporan-akhir
 func UploadLaporanAkhirPeserta(c *gin.Context) {
 	pesertaID, ok := pesertaIDDariToken(c)
@@ -656,7 +672,7 @@ func UploadLaporanAkhirPeserta(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ?", pesertaID).Order("id desc").First(&pendaftaran).Error; err != nil {
+	if err := config.DB.Where("user_id = ?", pesertaID).Order("id desc").First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran magang tidak ditemukan")
 		return
 	}
@@ -721,12 +737,12 @@ func UploadLaporanAkhirPeserta(c *gin.Context) {
 	}
 
 	// Sinkronkan status persetujuan pada penilaian magang jika ada (kembali menjadi menunggu review)
-	if pendaftaran.AkunPesertaID != nil {
+	if uid := pendaftaran.GetUserID(); uid > 0 {
 		var pen models.PenilaianMagang
-		if errPen := config.DB.Where("peserta_id = ?", *pendaftaran.AkunPesertaID).First(&pen).Error; errPen == nil {
+		if errPen := config.DB.Where("peserta_id = ?", uid).First(&pen).Error; errPen == nil {
 			if pen.LaporanAkhirDisetujui {
 				pen.LaporanAkhirDisetujui = false
-				_, _, _, _, rataAdmin := HitungSkorAdministratifOtomatis(config.DB, *pendaftaran.AkunPesertaID, false)
+				_, _, _, _, rataAdmin := HitungSkorAdministratifOtomatis(config.DB, uid, false)
 				pen.NilaiAdministratif = rataAdmin
 				setting, _ := GetOrCreatePengaturanPenilaian(config.DB)
 				nilaiAkhir := (pen.NilaiProfesional*setting.BobotProfesional +
@@ -762,7 +778,7 @@ func UploadLaporanAkhirPeserta(c *gin.Context) {
 		})
 
 		go func(mID uint, nmPeserta, jdl, link, ctt string) {
-			var mentor models.UserManajemen
+			var mentor models.User
 			if err := config.DB.Select("id, nama, email").First(&mentor, mID).Error; err == nil && mentor.Email != "" {
 				body := emailtemplates.TemplateLaporanAkhirMasukMentor(mentor.Nama, nmPeserta, jdl, link, ctt)
 				_ = services.SendEmail(mentor.Email, "Laporan Akhir Magang Diserahkan: "+nmPeserta, body)

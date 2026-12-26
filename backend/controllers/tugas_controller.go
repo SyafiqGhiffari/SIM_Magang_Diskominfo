@@ -61,8 +61,8 @@ func simpanFileLampiranTugas(c *gin.Context, file *multipart.FileHeader, mentorI
 		return "", errors.New("format berkas tidak didukung (harus PDF, PPT, DOC, XLS, ZIP, atau Gambar)")
 	}
 
-	if file.Size > 25*1024*1024 {
-		return "", errors.New("ukuran berkas tugas maksimal 25 MB")
+	if file.Size > 2*1024*1024 {
+		return "", errors.New("ukuran berkas tugas maksimal 2 MB")
 	}
 
 	uploadDir := filepath.Join("uploads", "tugas-magang", utils.SekarangWIB().Format("2006-01"))
@@ -102,8 +102,8 @@ func simpanFileTugas(c *gin.Context, file *multipart.FileHeader, pesertaID uint,
 		return "", errors.New("format berkas tidak didukung (harus PDF, ZIP, RAR, DOCX, PPTX, atau Gambar)")
 	}
 
-	if file.Size > 25*1024*1024 {
-		return "", errors.New("ukuran berkas tugas maksimal 25 MB")
+	if file.Size > 2*1024*1024 {
+		return "", errors.New("ukuran berkas tugas maksimal 2 MB")
 	}
 
 	uploadDir := filepath.Join("uploads", "tugas-peserta", utils.SekarangWIB().Format("2006-01"))
@@ -173,6 +173,29 @@ func parseTenggatWaktu(twStr string) (*time.Time, error) {
 	return nil, fmt.Errorf("format tenggat waktu '%s' tidak dikenali", twStr)
 }
 
+// IsPesertaTargetTugas mengecek apakah peserta magang memenuhi syarat sebagai target tugas umum berdasarkan tanggal mulai magangnya
+func IsPesertaTargetTugas(tglMulaiStr string, t models.TugasMagang) bool {
+	if tglMulaiStr == "" {
+		return true
+	}
+	datePart := strings.Split(tglMulaiStr, "T")[0]
+	tMulai, err := time.Parse("2006-01-02", datePart)
+	if err != nil {
+		return true
+	}
+	// Jika tugas dibuat pada atau setelah peserta mulai magang, maka tugas berlaku
+	if !t.CreatedAt.Truncate(24 * time.Hour).Before(tMulai) {
+		return true
+	}
+	// Jika tugas memiliki tenggat waktu dan tenggat waktu belum lewat sebelum peserta mulai magang, maka tugas berlaku
+	if t.TenggatWaktu != nil && !t.TenggatWaktu.Truncate(24 * time.Hour).Before(tMulai) {
+		return true
+	}
+	// Jika tugas dibuat sebelum peserta mulai magang dan tenggat waktunya sudah lewat sebelum peserta mulai magang (atau tanpa tenggat waktu),
+	// maka tugas ini adalah tugas lampau dan tidak dibebankan ke peserta baru.
+	return false
+}
+
 // ==============================================================================
 // ── BAGIAN MENTOR: KELOLA PENUGASAN MAGANG ────────────────────────────────────
 // ==============================================================================
@@ -216,17 +239,17 @@ func GetTugasMentor(c *gin.Context) {
 	}
 	if len(allUserIDs) > 0 {
 		var pendaftaransFoto []struct {
-			AkunPesertaID uint   `gorm:"column:akun_peserta_id"`
-			FilePasFoto   string `gorm:"column:file_pas_foto"`
+			UserID      uint   `gorm:"column:user_id"`
+			FilePasFoto string `gorm:"column:file_pas_foto"`
 		}
 		config.DB.Model(&models.PendaftaranMagang{}).
-			Select("akun_peserta_id, file_pas_foto").
-			Where("akun_peserta_id IN ? AND file_pas_foto != ''", allUserIDs).
+			Select("user_id, file_pas_foto").
+			Where("user_id IN ? AND file_pas_foto != ''", allUserIDs).
 			Scan(&pendaftaransFoto)
 
 		fotoMap := make(map[uint]string)
 		for _, pf := range pendaftaransFoto {
-			fotoMap[pf.AkunPesertaID] = pf.FilePasFoto
+			fotoMap[pf.UserID] = pf.FilePasFoto
 		}
 
 		for i := range tugasList {
@@ -247,14 +270,14 @@ func GetTugasMentor(c *gin.Context) {
 
 	// Ambil daftar peserta bimbingan aktif mentor ini untuk menghitung total target
 	var menteesRaw []models.PendaftaranMagang
-	config.DB.Preload("AkunPeserta").
-		Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mentorID).
+	config.DB.Preload("User").
+		Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND user_id > 0", mentorID).
 		Find(&menteesRaw)
 
 	todayTrunc := time.Now().Truncate(24 * time.Hour)
 	var mentees []models.PendaftaranMagang
 	for _, m := range menteesRaw {
-		if m.AkunPeserta != nil && (m.AkunPeserta.StatusMagang == "selesai" || m.AkunPeserta.StatusAkun != "aktif") {
+		if m.User.ID == 0 || m.User.Role != "peserta" || m.User.StatusMagang == "selesai" || m.User.StatusAkun != "aktif" {
 			continue
 		}
 		if m.TanggalSelesai != "" {
@@ -327,7 +350,7 @@ func GetTugasMentor(c *gin.Context) {
 			item.TargetPesertaInfo.Tipe = "mahasiswa"
 			countMhs := 0
 			for _, m := range mentees {
-				if strings.EqualFold(m.KategoriPendaftar, "mahasiswa") {
+				if strings.EqualFold(m.KategoriPendaftar, "mahasiswa") && IsPesertaTargetTugas(m.TanggalMulai, t) {
 					countMhs++
 				}
 			}
@@ -337,7 +360,7 @@ func GetTugasMentor(c *gin.Context) {
 			item.TargetPesertaInfo.Tipe = "siswa"
 			countSiswa := 0
 			for _, m := range mentees {
-				if strings.EqualFold(m.KategoriPendaftar, "siswa") {
+				if strings.EqualFold(m.KategoriPendaftar, "siswa") && IsPesertaTargetTugas(m.TanggalMulai, t) {
 					countSiswa++
 				}
 			}
@@ -345,17 +368,19 @@ func GetTugasMentor(c *gin.Context) {
 			item.TargetPesertaInfo.NamaPeserta = "Khusus Siswa"
 		} else {
 			item.TargetPesertaInfo.Tipe = "semua_bimbingan"
-			if t.PosisiBidang != "" && t.PosisiBidang != "semua" {
-				countBidang := 0
-				for _, m := range mentees {
-					if strings.EqualFold(m.PosisiBidang, t.PosisiBidang) {
-						countBidang++
+			countTarget := 0
+			for _, m := range mentees {
+				if t.PosisiBidang != "" && t.PosisiBidang != "semua" {
+					if strings.EqualFold(m.PosisiBidang, t.PosisiBidang) && IsPesertaTargetTugas(m.TanggalMulai, t) {
+						countTarget++
+					}
+				} else {
+					if IsPesertaTargetTugas(m.TanggalMulai, t) {
+						countTarget++
 					}
 				}
-				item.TargetPesertaInfo.TotalTarget = countBidang
-			} else {
-				item.TargetPesertaInfo.TotalTarget = totalPesertaBimbingan
 			}
+			item.TargetPesertaInfo.TotalTarget = countTarget
 			item.TargetPesertaInfo.NamaPeserta = "Seluruh Peserta Bimbingan"
 		}
 
@@ -471,9 +496,10 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 	}
 
 	var pendaftaranList []models.PendaftaranMagang
-	err := config.DB.Preload("AkunPeserta").
-		Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mentorID).
-		Order("nama_lengkap asc").
+	err := config.DB.Preload("User").
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mentorID).
+		Order("pendaftaran_magangs.nama_lengkap asc").
 		Find(&pendaftaranList).Error
 
 	if err != nil {
@@ -482,7 +508,7 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 	}
 
 	type PesertaItem struct {
-		ID                uint   `json:"id"` // akun_peserta_id
+		ID                uint   `json:"id"` // user_id
 		PendaftaranID     uint   `json:"pendaftaran_id"`
 		Nama              string `json:"nama"`
 		Email             string `json:"email"`
@@ -490,20 +516,23 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 		Institusi         string `json:"institusi"`
 		PosisiBidang      string `json:"posisi_bidang"`
 		FotoProfil        string `json:"foto_profil"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	var hasil []PesertaItem
 	sudahAda := make(map[uint]bool)
 	now := time.Now().Truncate(24 * time.Hour)
 
 	for _, p := range pendaftaranList {
-		if p.AkunPesertaID == nil || sudahAda[*p.AkunPesertaID] {
+		uid := p.GetUserID()
+		if uid == 0 || sudahAda[uid] {
 			continue
 		}
 
 		// Jangan tampilkan peserta yang sudah selesai magang atau akun nonaktif
-		if p.AkunPeserta != nil {
-			if p.AkunPeserta.StatusMagang == "selesai" || p.AkunPeserta.StatusAkun != "aktif" {
+		if p.User.ID > 0 {
+			if p.User.StatusMagang == "selesai" || p.User.StatusAkun != "aktif" {
 				continue
 			}
 		}
@@ -516,11 +545,11 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 			}
 		}
 
-		sudahAda[*p.AkunPesertaID] = true
+		sudahAda[uid] = true
 
 		foto := ""
-		if p.AkunPeserta != nil && p.AkunPeserta.FotoProfil != "" {
-			foto = p.AkunPeserta.FotoProfil
+		if p.User.ID > 0 && p.User.FotoProfil != "" {
+			foto = p.User.FotoProfil
 		} else if p.FilePasFoto != "" {
 			foto = p.FilePasFoto
 		}
@@ -530,8 +559,8 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 			institusi = p.AsalSekolah
 		}
 
-		hasil = append(hasil, PesertaItem{
-			ID:                *p.AkunPesertaID,
+		item := PesertaItem{
+			ID:                uid,
 			PendaftaranID:     p.ID,
 			Nama:              p.NamaLengkap,
 			Email:             p.Email,
@@ -539,7 +568,13 @@ func GetPesertaBimbinganUntukTugas(c *gin.Context) {
 			Institusi:         institusi,
 			PosisiBidang:      p.PosisiBidang,
 			FotoProfil:        foto,
-		})
+		}
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			item.TeamMeta = meta
+		} else if meta, ok := teamByUser[uid]; ok {
+			item.TeamMeta = meta
+		}
+		hasil = append(hasil, item)
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Peserta bimbingan berhasil dimuat", hasil)
@@ -674,7 +709,7 @@ func CreateTugasMentor(c *gin.Context) {
 
 	// Hubungkan relasi many-to-many jika target spesifik
 	if targetPeserta == "spesifik" && len(targetUserIDs) > 0 {
-		var pesertaList []models.UserManajemen
+		var pesertaList []models.User
 		config.DB.Where("id IN ?", targetUserIDs).Find(&pesertaList)
 		if len(pesertaList) > 0 {
 			_ = config.DB.Model(&tugasBaru).Association("PesertaAkses").Append(&pesertaList)
@@ -694,18 +729,18 @@ func CreateTugasMentor(c *gin.Context) {
 			hariIni := utils.TanggalHariIni()
 			var mentees []models.PendaftaranMagang
 			q := config.DB.
-				Joins("JOIN user_manajemens u ON u.id = pendaftaran_magangs.akun_peserta_id").
-				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND pendaftaran_magangs.akun_peserta_id IS NOT NULL", mID).
+				Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mID).
 				Where("u.status_magang = 'aktif' AND u.status_akun = 'aktif'").
 				Where("pendaftaran_magangs.tanggal_selesai IS NULL OR DATE(pendaftaran_magangs.tanggal_selesai) >= ?", hariIni)
 
 			if targetJ != "" && targetJ != "semua" {
 				q = q.Where("LOWER(pendaftaran_magangs.kategori_pendaftar) = ?", strings.ToLower(targetJ))
 			}
-			q.Select("pendaftaran_magangs.akun_peserta_id").Find(&mentees)
+			q.Select("pendaftaran_magangs.user_id").Find(&mentees)
 			for _, m := range mentees {
-				if m.AkunPesertaID != nil {
-					recipientUserIDs = append(recipientUserIDs, *m.AkunPesertaID)
+				if uid := m.GetUserID(); uid > 0 {
+					recipientUserIDs = append(recipientUserIDs, uid)
 				}
 			}
 		}
@@ -715,7 +750,7 @@ func CreateTugasMentor(c *gin.Context) {
 			deadlineStr = tenggat.Format("02 January 2006 15:04 WIB")
 		}
 
-		var mentor models.UserManajemen
+		var mentor models.User
 		config.DB.Select("id, nama").First(&mentor, mID)
 		namaMentor := mentor.Nama
 		if namaMentor == "" {
@@ -736,7 +771,7 @@ func CreateTugasMentor(c *gin.Context) {
 				UrlTujuan:    "/peserta/pembelajaran/tugas",
 			})
 
-			var peserta models.UserManajemen
+			var peserta models.User
 			if err := config.DB.Select("id, nama, email").First(&peserta, pid).Error; err == nil && peserta.Email != "" {
 				bodyEmail := emailtemplates.TemplateTugasBaru(peserta.Nama, judulTugas, namaMentor, deadlineStr)
 				_ = services.SendEmail(peserta.Email, "Penugasan Magang Baru: "+judulTugas, bodyEmail)
@@ -835,7 +870,7 @@ func UpdateTugasMentor(c *gin.Context) {
 			}
 		}
 
-		var pesertaList []models.UserManajemen
+		var pesertaList []models.User
 		if len(targetUserIDs) > 0 {
 			config.DB.Where("id IN ?", targetUserIDs).Find(&pesertaList)
 			if len(targetUserIDs) == 1 {
@@ -889,15 +924,19 @@ func UpdateTugasMentor(c *gin.Context) {
 		if targetP == "spesifik" && len(specificIDs) > 0 {
 			recipientUserIDs = specificIDs
 		} else {
+			hariIni := utils.TanggalHariIni()
 			var mentees []models.PendaftaranMagang
-			q := config.DB.Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mID)
+			q := config.DB.Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mID).
+				Where("u.status_magang = 'aktif' AND u.status_akun = 'aktif'").
+				Where("pendaftaran_magangs.tanggal_selesai IS NULL OR DATE(pendaftaran_magangs.tanggal_selesai) >= ?", hariIni)
 			if targetJ != "" && targetJ != "semua" {
-				q = q.Where("kategori_pendaftar = ?", targetJ)
+				q = q.Where("pendaftaran_magangs.kategori_pendaftar = ?", targetJ)
 			}
 			q.Find(&mentees)
 			for _, m := range mentees {
-				if m.AkunPesertaID != nil {
-					recipientUserIDs = append(recipientUserIDs, *m.AkunPesertaID)
+				if uid := m.GetUserID(); uid > 0 {
+					recipientUserIDs = append(recipientUserIDs, uid)
 				}
 			}
 		}
@@ -1009,8 +1048,9 @@ func GetPengumpulanTugasMentor(c *gin.Context) {
 
 	// Ambil semua mentees yang relevan
 	var mentees []models.PendaftaranMagang
-	qMentee := config.DB.Preload("AkunPeserta").
-		Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mentorID)
+	qMentee := config.DB.Preload("User").
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mentorID)
 	if tugas.TargetPeserta == "spesifik" || len(tugas.PesertaAkses) > 0 {
 		var ids []uint
 		for _, p := range tugas.PesertaAkses {
@@ -1020,16 +1060,16 @@ func GetPengumpulanTugasMentor(c *gin.Context) {
 			ids = append(ids, *tugas.PesertaID)
 		}
 		if len(ids) > 0 {
-			qMentee = qMentee.Where("akun_peserta_id IN ?", ids)
+			qMentee = qMentee.Where("pendaftaran_magangs.user_id IN ?", ids)
 		}
 	} else if tugas.TargetPeserta == "mahasiswa" || tugas.TargetJenjang == "mahasiswa" {
-		qMentee = qMentee.Where("LOWER(kategori_pendaftar) = 'mahasiswa'")
+		qMentee = qMentee.Where("LOWER(pendaftaran_magangs.kategori_pendaftar) = 'mahasiswa'")
 	} else if tugas.TargetPeserta == "siswa" || tugas.TargetJenjang == "siswa" {
-		qMentee = qMentee.Where("LOWER(kategori_pendaftar) = 'siswa'")
+		qMentee = qMentee.Where("LOWER(pendaftaran_magangs.kategori_pendaftar) = 'siswa'")
 	} else if tugas.PesertaID != nil {
-		qMentee = qMentee.Where("akun_peserta_id = ?", *tugas.PesertaID)
+		qMentee = qMentee.Where("pendaftaran_magangs.user_id = ?", *tugas.PesertaID)
 	} else if tugas.PosisiBidang != "" && tugas.PosisiBidang != "semua" {
-		qMentee = qMentee.Where("posisi_bidang = ?", tugas.PosisiBidang)
+		qMentee = qMentee.Where("pendaftaran_magangs.posisi_bidang = ?", tugas.PosisiBidang)
 	}
 	qMentee.Find(&mentees)
 
@@ -1053,19 +1093,18 @@ func GetPengumpulanTugasMentor(c *gin.Context) {
 		FotoProfil        string                  `json:"foto_profil"`
 		StatusPengumpulan string                  `json:"status_pengumpulan"` // "belum" | "menunggu" | "revisi" | "dinilai"
 		Pengumpulan       *models.PengumpulanTugas `json:"pengumpulan"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	var hasilPeserta []PesertaSubmissionItem
 	now := time.Now()
 
 	for _, m := range mentees {
-		var pID uint
-		if m.AkunPesertaID != nil {
-			pID = *m.AkunPesertaID
-		}
+		pID := m.GetUserID()
 		foto := ""
-		if m.AkunPeserta != nil && m.AkunPeserta.FotoProfil != "" {
-			foto = m.AkunPeserta.FotoProfil
+		if m.User.ID > 0 && m.User.FotoProfil != "" {
+			foto = m.User.FotoProfil
 		} else if m.FilePasFoto != "" {
 			foto = m.FilePasFoto
 		}
@@ -1083,6 +1122,11 @@ func GetPengumpulanTugasMentor(c *gin.Context) {
 			PosisiBidang: m.PosisiBidang,
 			FotoProfil:   foto,
 		}
+		if meta, ok := teamByPendaftaran[m.ID]; ok {
+			item.TeamMeta = meta
+		} else if meta, ok := teamByUser[pID]; ok {
+			item.TeamMeta = meta
+		}
 
 		if sub, ada := mapKumpul[pID]; ada {
 			// Jika pengumpulan masih berstatus menunggu (sedang menunggu koreksi esai atau review ulang),
@@ -1093,9 +1137,16 @@ func GetPengumpulanTugasMentor(c *gin.Context) {
 			item.Pengumpulan = &sub
 			item.StatusPengumpulan = sub.Status
 		} else {
+			// Jika tugas bertarget umum dan peserta belum mulai magang saat tugas ini berakhir, jangan bebankan di daftar belum kumpul
+			if tugas.TargetPeserta != "spesifik" && len(tugas.PesertaAkses) == 0 && tugas.PesertaID == nil {
+				if !IsPesertaTargetTugas(m.TanggalMulai, tugas) {
+					continue
+				}
+			}
+
 			// Jika peserta sudah selesai magang dan tidak mengumpulkan tugas ini, jangan tampilkan di daftar belum kumpul
 			isSelesai := false
-			if m.AkunPeserta != nil && (m.AkunPeserta.StatusMagang == "selesai" || m.AkunPeserta.StatusAkun != "aktif") {
+			if m.User.ID > 0 && (m.User.StatusMagang == "selesai" || m.User.StatusAkun != "aktif") {
 				isSelesai = true
 			}
 			if m.TanggalSelesai != "" {
@@ -1224,7 +1275,7 @@ func ReviewPengumpulanTugasMentor(c *gin.Context) {
 
 	// Kirim notifikasi hasil evaluasi tugas ke peserta (in-app & email)
 	go func(pid uint, jdl, act, ctt string, n *float64, qID uint) {
-		var peserta models.UserManajemen
+		var peserta models.User
 		_ = config.DB.Select("id, nama, email").First(&peserta, pid)
 
 		if strings.ToLower(act) == "revisi" {
@@ -1396,32 +1447,51 @@ func GetTugasPeserta(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	config.DB.Where("akun_peserta_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
+	config.DB.Where("user_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
 
 	pastikanTugasBawaan(pendaftaran.MentorID)
 
 	bidang := pendaftaran.PosisiBidang
 	jenjang := strings.ToLower(pendaftaran.KategoriPendaftar) // "mahasiswa" atau "siswa"
 
+	tglMulai := ""
+	if pendaftaran.TanggalMulai != "" {
+		tglMulai = strings.Split(pendaftaran.TanggalMulai, "T")[0]
+	}
+
+	kondisiUmum := "(target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR " +
+		"(target_peserta = 'mahasiswa' AND ? = 'mahasiswa') OR " +
+		"(target_peserta = 'siswa' AND ? = 'siswa') OR " +
+		"(peserta_id IS NULL AND (target_peserta = '' OR target_peserta IS NULL))"
+
+	if tglMulai != "" {
+		kondisiUmum = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmum, tglMulai, tglMulai)
+	}
+
+	kondisiKhusus := "id IN (SELECT tugas_id FROM tugas_peserta_akses WHERE peserta_id = ?) OR " +
+		"peserta_id = ? OR " +
+		"id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)"
+
 	// Query tugas yang relevan untuk peserta ini
 	var tugasList []models.TugasMagang
 	q := config.DB.Model(&models.TugasMagang{}).Preload("Mentor")
 	if pendaftaran.MentorID != nil {
 		q = q.Where(
-			"(mentor_id IS NULL OR mentor_id = ?) AND ("+
-				"(target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR "+
-				"(target_peserta = 'mahasiswa' AND ? = 'mahasiswa') OR "+
-				"(target_peserta = 'siswa' AND ? = 'siswa') OR "+
-				"id IN (SELECT tugas_id FROM tugas_peserta_akses WHERE peserta_id = ?) OR "+
-				"peserta_id = ? OR "+
-				"(peserta_id IS NULL AND (target_peserta = '' OR target_peserta IS NULL))"+
-				")",
-			*pendaftaran.MentorID, jenjang, jenjang, jenjang, pesertaID, pesertaID,
+			"(mentor_id IS NULL OR mentor_id = ?) AND ("+kondisiUmum+" OR "+kondisiKhusus+")",
+			*pendaftaran.MentorID, jenjang, jenjang, jenjang, pesertaID, pesertaID, pesertaID,
 		)
 	} else if bidang != "" {
-		q = q.Where("(posisi_bidang = 'semua' OR posisi_bidang = ?) AND (peserta_id IS NULL OR peserta_id = ?)", bidang, pesertaID)
+		kondisiUmumBidang := "(posisi_bidang = 'semua' OR posisi_bidang = ?) AND peserta_id IS NULL"
+		if tglMulai != "" {
+			kondisiUmumBidang = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmumBidang, tglMulai, tglMulai)
+		}
+		q = q.Where("("+kondisiUmumBidang+") OR peserta_id = ? OR id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)", bidang, pesertaID, pesertaID)
 	} else {
-		q = q.Where("peserta_id IS NULL OR peserta_id = ?", pesertaID)
+		kondisiUmumPolos := "peserta_id IS NULL"
+		if tglMulai != "" {
+			kondisiUmumPolos = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmumPolos, tglMulai, tglMulai)
+		}
+		q = q.Where("("+kondisiUmumPolos+") OR peserta_id = ? OR id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)", pesertaID, pesertaID)
 	}
 	q.Order("id desc").Find(&tugasList)
 
@@ -1471,6 +1541,13 @@ func GetTugasPeserta(c *gin.Context) {
 				totalMenunggu++
 			}
 		} else {
+			// Jika bukan tugas spesifik dan peserta belum mulai magang saat tugas ini berakhir, lewati
+			if t.TargetPeserta != "spesifik" && t.PesertaID == nil {
+				if !IsPesertaTargetTugas(pendaftaran.TanggalMulai, t) {
+					continue
+				}
+			}
+
 			item.Pengumpulan = nil
 			if t.TenggatWaktu != nil && now.After(*t.TenggatWaktu) {
 				item.StatusTugas = "terlambat"
@@ -1635,7 +1712,7 @@ func KumpulTugasPeserta(c *gin.Context) {
 	// Notifikasi in-app & email ke mentor jika ada
 	if tugas.MentorID != nil {
 		mentorID := *tugas.MentorID
-		var userPeserta models.UserManajemen
+		var userPeserta models.User
 		config.DB.First(&userPeserta, pesertaID)
 
 		go func(mID uint, namaPeserta string, t models.TugasMagang, p models.PengumpulanTugas) {
@@ -1652,7 +1729,7 @@ func KumpulTugasPeserta(c *gin.Context) {
 				Gabungkan:    false,
 			})
 
-			var mentor models.UserManajemen
+			var mentor models.User
 			if err := config.DB.Select("id, nama, email").First(&mentor, mID).Error; err == nil && mentor.Email != "" {
 				subject := fmt.Sprintf("Tugas Magang Dikumpulkan: %s (%s)", t.Judul, namaPeserta)
 				body := emailtemplates.TemplateTugasDikumpulkanMentor(mentor.Nama, namaPeserta, t.Judul, p.CatatanPeserta, t.ID)
@@ -1944,7 +2021,7 @@ func KumpulKuisPeserta(c *gin.Context) {
 	// Notifikasi in-app & email ke mentor
 	if tugas.MentorID != nil {
 		mentorID := *tugas.MentorID
-		var userPeserta models.UserManajemen
+		var userPeserta models.User
 		config.DB.First(&userPeserta, pesertaID)
 
 		pesanNotif := fmt.Sprintf("Peserta %s telah menyelesaikan kuis '%s' (Percobaan ke-%d) dengan skor %.0f", userPeserta.Nama, tugas.Judul, percobaanKe, nilaiAkhir)
@@ -1966,7 +2043,7 @@ func KumpulKuisPeserta(c *gin.Context) {
 				Gabungkan:    false,
 			})
 
-			var mentor models.UserManajemen
+			var mentor models.User
 			if err := config.DB.Select("id, nama, email").First(&mentor, mID).Error; err == nil && mentor.Email != "" {
 				subject := fmt.Sprintf("Kuis Magang Selesai: %s (%s)", t.Judul, namaPeserta)
 				skorStr := fmt.Sprintf("%.0f", skor)

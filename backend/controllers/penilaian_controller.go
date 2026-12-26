@@ -11,6 +11,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -112,8 +113,20 @@ func HitungIndeksDanPredikat(nilai float64) (indeks string, predikat string) {
 	}
 }
 
-// HitungSkorAdministratifOtomatis menghitung nilai kehadiran, logbook, tugas secara otomatis
-func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDisetujui bool) (skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataRata float64) {
+// ItemDetailTugas mencatat rincian satu tugas/kuis untuk transparansi audit penilaian administratif
+type ItemDetailTugas struct {
+	ID                uint     `json:"id"`
+	Judul             string   `json:"judul"`
+	Tipe              string   `json:"tipe"` // "tugas" atau "kuis"
+	TenggatWaktu      *string  `json:"tenggat_waktu"`
+	StatusPengumpulan string   `json:"status_pengumpulan"` // "dinilai", "menunggu", "revisi", "terlambat", "belum_kumpul"
+	Nilai             *float64 `json:"nilai"`
+	NilaiEfektif      float64  `json:"nilai_efektif"`
+	TanggalKumpul     *string  `json:"tanggal_kumpul"`
+}
+
+// HitungSkorAdministratifDetail menghitung skor administratif sekaligus mengembalikan rincian audit kalkulasi (presensi, logbook, tugas, laporan)
+func HitungSkorAdministratifDetail(db *gorm.DB, pesertaID uint, laporanAkhirDisetujui bool) (skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataRata float64, detail gin.H) {
 	// 1. Kehadiran Presensi (Hadir: 100, Terlambat: 75, Izin/Sakit: 50, Alfa: 0)
 	type PresensiRekapStatus struct {
 		Status string
@@ -128,16 +141,22 @@ func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDi
 
 	var totalPresensi int64
 	var totalPoinPresensi float64
+	var countHadir, countTerlambat, countIzinSakit, countAlfa int64
+
 	for _, r := range rekapPresensi {
 		totalPresensi += r.Jumlah
 		switch r.Status {
 		case "hadir":
+			countHadir += r.Jumlah
 			totalPoinPresensi += float64(r.Jumlah) * 100.0
 		case "terlambat":
+			countTerlambat += r.Jumlah
 			totalPoinPresensi += float64(r.Jumlah) * 75.0
 		case "izin", "sakit":
+			countIzinSakit += r.Jumlah
 			totalPoinPresensi += float64(r.Jumlah) * 50.0
 		case "alfa":
+			countAlfa += r.Jumlah
 			totalPoinPresensi += float64(r.Jumlah) * 0.0
 		}
 	}
@@ -162,27 +181,43 @@ func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDi
 
 	// 3. Tugas (Dihitung dari ketepatan waktu & nilai pengumpulan tugas yang relevan)
 	var pendaftaran models.PendaftaranMagang
-	db.Where("akun_peserta_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
+	db.Where("user_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
+
+	tglMulai := utils.TanggalEfektifMulai(pendaftaran.TanggalMulai, pendaftaran.DiterimaPada)
+
+	kondisiUmum := "(target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR " +
+		"(target_peserta = 'mahasiswa' AND ? = 'mahasiswa') OR " +
+		"(target_peserta = 'siswa' AND ? = 'siswa') OR " +
+		"(peserta_id IS NULL AND (target_peserta = '' OR target_peserta IS NULL))"
+
+	if tglMulai != "" {
+		kondisiUmum = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmum, tglMulai, tglMulai)
+	}
+
+	kondisiKhusus := "id IN (SELECT tugas_id FROM tugas_peserta_akses WHERE peserta_id = ?) OR " +
+		"peserta_id = ? OR " +
+		"id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)"
 
 	var tugasList []models.TugasMagang
 	qTugas := db.Model(&models.TugasMagang{})
 	if pendaftaran.MentorID != nil {
 		jenjang := strings.ToLower(pendaftaran.KategoriPendaftar)
 		qTugas = qTugas.Where(
-			"(mentor_id IS NULL OR mentor_id = ?) AND ("+
-				"(target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR "+
-				"(target_peserta = 'mahasiswa' AND ? = 'mahasiswa') OR "+
-				"(target_peserta = 'siswa' AND ? = 'siswa') OR "+
-				"id IN (SELECT tugas_id FROM tugas_peserta_akses WHERE peserta_id = ?) OR "+
-				"peserta_id = ? OR "+
-				"(peserta_id IS NULL AND (target_peserta = '' OR target_peserta IS NULL))"+
-				")",
-			*pendaftaran.MentorID, jenjang, jenjang, jenjang, pesertaID, pesertaID,
+			"(mentor_id IS NULL OR mentor_id = ?) AND ("+kondisiUmum+" OR "+kondisiKhusus+")",
+			*pendaftaran.MentorID, jenjang, jenjang, jenjang, pesertaID, pesertaID, pesertaID,
 		)
 	} else if pendaftaran.PosisiBidang != "" {
-		qTugas = qTugas.Where("(posisi_bidang = 'semua' OR posisi_bidang = ?) AND (peserta_id IS NULL OR peserta_id = ?)", pendaftaran.PosisiBidang, pesertaID)
+		kondisiUmumBidang := "(posisi_bidang = 'semua' OR posisi_bidang = ?) AND peserta_id IS NULL"
+		if tglMulai != "" {
+			kondisiUmumBidang = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmumBidang, tglMulai, tglMulai)
+		}
+		qTugas = qTugas.Where("("+kondisiUmumBidang+") OR peserta_id = ? OR id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)", pendaftaran.PosisiBidang, pesertaID, pesertaID)
 	} else {
-		qTugas = qTugas.Where("peserta_id IS NULL OR peserta_id = ?", pesertaID)
+		kondisiUmumPolos := "peserta_id IS NULL"
+		if tglMulai != "" {
+			kondisiUmumPolos = fmt.Sprintf("((%s) AND (DATE(created_at) >= '%s' OR (tenggat_waktu IS NOT NULL AND DATE(tenggat_waktu) >= '%s')))", kondisiUmumPolos, tglMulai, tglMulai)
+		}
+		qTugas = qTugas.Where("("+kondisiUmumPolos+") OR peserta_id = ? OR id IN (SELECT tugas_id FROM pengumpulan_tugas WHERE peserta_id = ?)", pesertaID, pesertaID)
 	}
 	qTugas.Find(&tugasList)
 
@@ -193,41 +228,97 @@ func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDi
 		mapPengumpulan[p.TugasID] = p
 	}
 
+	// Filter lagi tugas umum yang belum dikumpulkan menggunakan helper IsPesertaTargetTugas
+	var filteredTugas []models.TugasMagang
+	for _, t := range tugasList {
+		if _, ada := mapPengumpulan[t.ID]; ada {
+			filteredTugas = append(filteredTugas, t)
+		} else if t.TargetPeserta != "spesifik" && t.PesertaID == nil {
+			if IsPesertaTargetTugas(tglMulai, t) {
+				filteredTugas = append(filteredTugas, t)
+			}
+		} else {
+			filteredTugas = append(filteredTugas, t)
+		}
+	}
+	tugasList = filteredTugas
+
+	var daftarTugasDetail []ItemDetailTugas
+	now := time.Now()
+	var totalNilaiTugas float64
+
 	if len(tugasList) > 0 {
-		var totalNilaiTugas float64
 		for _, t := range tugasList {
+			item := ItemDetailTugas{
+				ID:    t.ID,
+				Judul: t.Judul,
+				Tipe:  t.TipeTugas,
+			}
+			if t.TenggatWaktu != nil {
+				tStr := t.TenggatWaktu.Format("02 Jan 2006 15:04")
+				item.TenggatWaktu = &tStr
+			}
+
 			if p, ada := mapPengumpulan[t.ID]; ada {
+				item.StatusPengumpulan = p.Status
+				item.Nilai = p.Nilai
+				if !p.CreatedAt.IsZero() {
+					kStr := p.CreatedAt.Format("02 Jan 2006 15:04")
+					item.TanggalKumpul = &kStr
+				}
 				switch p.Status {
 				case "dinilai":
 					if p.Nilai != nil {
-						totalNilaiTugas += *p.Nilai
+						item.NilaiEfektif = *p.Nilai
 					} else {
-						totalNilaiTugas += 100.0
+						item.NilaiEfektif = 100.0
 					}
 				case "menunggu":
-					totalNilaiTugas += 85.0
+					item.NilaiEfektif = 85.0
 				case "revisi":
-					totalNilaiTugas += 50.0
+					item.NilaiEfektif = 50.0
 				}
+				totalNilaiTugas += item.NilaiEfektif
+			} else {
+				if t.TenggatWaktu != nil && now.After(*t.TenggatWaktu) {
+					item.StatusPengumpulan = "terlambat"
+				} else {
+					item.StatusPengumpulan = "belum_kumpul"
+				}
+				item.NilaiEfektif = 0.0
 			}
+			daftarTugasDetail = append(daftarTugasDetail, item)
 		}
 		skorTugas = math.Round((totalNilaiTugas / float64(len(tugasList))) * 100) / 100
 	} else if len(pengumpulanList) > 0 {
-		var totalNilaiTugas float64
 		var countDinilai int
 		for _, p := range pengumpulanList {
+			item := ItemDetailTugas{
+				ID:                p.TugasID,
+				Judul:             fmt.Sprintf("Tugas #%d", p.TugasID),
+				Tipe:              "tugas",
+				StatusPengumpulan: p.Status,
+				Nilai:             p.Nilai,
+			}
+			if !p.CreatedAt.IsZero() {
+				kStr := p.CreatedAt.Format("02 Jan 2006 15:04")
+				item.TanggalKumpul = &kStr
+			}
 			switch p.Status {
 			case "dinilai":
 				if p.Nilai != nil {
-					totalNilaiTugas += *p.Nilai
+					item.NilaiEfektif = *p.Nilai
 				} else {
-					totalNilaiTugas += 100.0
+					item.NilaiEfektif = 100.0
 				}
+				totalNilaiTugas += item.NilaiEfektif
 				countDinilai++
 			case "menunggu":
+				item.NilaiEfektif = 85.0
 				totalNilaiTugas += 85.0
 				countDinilai++
 			}
+			daftarTugasDetail = append(daftarTugasDetail, item)
 		}
 		if countDinilai > 0 {
 			skorTugas = math.Round((totalNilaiTugas / float64(countDinilai)) * 100) / 100
@@ -246,6 +337,93 @@ func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDi
 	}
 
 	rataRata = math.Round(((skorAbsensi+skorLogbook+skorTugas+skorLaporan)/4.0)*100) / 100
+
+	detail = gin.H{
+		"presensi": gin.H{
+			"total_hari":  totalPresensi,
+			"total_poin":  totalPoinPresensi,
+			"hadir":       countHadir,
+			"terlambat":   countTerlambat,
+			"izin_sakit":  countIzinSakit,
+			"alfa":        countAlfa,
+			"skor":        skorAbsensi,
+		},
+		"logbook": gin.H{
+			"terisi":      terisiLogbook,
+			"total_hari":  totalPresensi,
+			"skor":        skorLogbook,
+		},
+		"tugas": gin.H{
+			"total_tugas": len(tugasList),
+			"total_nilai": totalNilaiTugas,
+			"skor":        skorTugas,
+			"daftar":      daftarTugasDetail,
+		},
+		"laporan": gin.H{
+			"file_laporan": pendaftaran.FileLaporanAkhir,
+			"status":       pendaftaran.StatusLaporanAkhir,
+			"disetujui":    laporanAkhirDisetujui,
+			"skor":         skorLaporan,
+		},
+	}
+	return
+}
+
+// applyLockedDetailNilai memperbarui nilai administratif jika penilaian sudah final menggunakan snapshot nilai terkunci dari DetailNilai
+func applyLockedDetailNilai(detailNilai string, nilaiAdmin float64, skorAbsensi *float64, skorLogbook *float64, skorTugas *float64, skorLaporan *float64, rataAdmin *float64, detailKalkulasi gin.H) {
+	if detailNilai == "" {
+		return
+	}
+	var dItems []map[string]interface{}
+	if err := json.Unmarshal([]byte(detailNilai), &dItems); err != nil {
+		return
+	}
+	for _, it := range dItems {
+		idStr, _ := it["id"].(string)
+		teksStr, _ := it["teks"].(string)
+		katStr, _ := it["kategori"].(string)
+		valFloat, ok := it["nilai"].(float64)
+		if !ok {
+			continue
+		}
+		isAdm := strings.HasPrefix(idStr, "adm_") || strings.HasPrefix(idStr, "administratif_") || katStr == "administratif" || katStr == "administrasi"
+		if !isAdm && katStr != "" {
+			continue
+		}
+
+		if idStr == "adm_1" || (isAdm && (strings.Contains(strings.ToLower(teksStr), "absensi") || strings.Contains(strings.ToLower(teksStr), "kehadiran"))) {
+			*skorAbsensi = valFloat
+		} else if idStr == "adm_2" || (isAdm && strings.Contains(strings.ToLower(teksStr), "logbook")) {
+			*skorLogbook = valFloat
+		} else if idStr == "adm_3" || (isAdm && strings.Contains(strings.ToLower(teksStr), "tugas")) {
+			*skorTugas = valFloat
+		} else if idStr == "adm_4" || (isAdm && strings.Contains(strings.ToLower(teksStr), "laporan")) {
+			*skorLaporan = valFloat
+		}
+	}
+	if nilaiAdmin > 0 {
+		*rataAdmin = nilaiAdmin
+	}
+	if detailKalkulasi != nil {
+		if presensiMap, ok := detailKalkulasi["presensi"].(gin.H); ok {
+			presensiMap["skor"] = *skorAbsensi
+		}
+		if logbookMap, ok := detailKalkulasi["logbook"].(gin.H); ok {
+			logbookMap["skor"] = *skorLogbook
+		}
+		if tugasMap, ok := detailKalkulasi["tugas"].(gin.H); ok {
+			tugasMap["skor"] = *skorTugas
+		}
+		if laporanMap, ok := detailKalkulasi["laporan"].(gin.H); ok {
+			laporanMap["skor"] = *skorLaporan
+		}
+		detailKalkulasi["is_locked"] = true
+	}
+}
+
+// HitungSkorAdministratifOtomatis menghitung nilai kehadiran, logbook, tugas secara otomatis
+func HitungSkorAdministratifOtomatis(db *gorm.DB, pesertaID uint, laporanAkhirDisetujui bool) (skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataRata float64) {
+	skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataRata, _ = HitungSkorAdministratifDetail(db, pesertaID, laporanAkhirDisetujui)
 	return
 }
 
@@ -329,12 +507,17 @@ func GetAllRekapPenilaianAdmin(c *gin.Context) {
 		StatusMagang          string     `json:"status_magang"`
 		StatusAkun            string     `json:"status_akun"`
 		PenilaianID           *uint      `json:"penilaian_id"`
+		NilaiProfesional      *float64   `json:"nilai_profesional"`
+		NilaiPersonal         *float64   `json:"nilai_personal"`
+		NilaiSosial           *float64   `json:"nilai_sosial"`
+		NilaiAdministratif    *float64   `json:"nilai_administratif"`
 		NilaiAkhirAngka       *float64   `json:"nilai_akhir_angka"`
 		IndeksNilaiAkhir      *string    `json:"indeks_nilai_akhir"`
 		PredikatAkhir         *string    `json:"predikat_akhir"`
 		StatusPenilaian       string     `json:"status_penilaian"`
 		LaporanAkhirDisetujui bool       `json:"laporan_akhir_disetujui"`
 		TanggalPenilaian      *time.Time `json:"tanggal_penilaian"`
+		utils.TeamMeta
 	}
 
 	var hasil []BarisPesertaPenilaian
@@ -353,20 +536,31 @@ func GetAllRekapPenilaianAdmin(c *gin.Context) {
 			u.status_magang AS status_magang,
 			u.status_akun AS status_akun,
 			pn.id AS penilaian_id,
+			pn.nilai_profesional AS nilai_profesional,
+			pn.nilai_personal AS nilai_personal,
+			pn.nilai_sosial AS nilai_sosial,
+			pn.nilai_administratif AS nilai_administratif,
 			pn.nilai_akhir_angka AS nilai_akhir_angka,
 			pn.indeks_nilai_akhir AS indeks_nilai_akhir,
 			pn.predikat_akhir AS predikat_akhir,
 			COALESCE(pn.status_penilaian, 'belum_dinilai') AS status_penilaian,
 			COALESCE(pn.laporan_akhir_disetujui, 0) AS laporan_akhir_disetujui,
 			pn.tanggal_penilaian AS tanggal_penilaian
-		FROM user_manajemens u
-		LEFT JOIN pendaftaran_magangs p ON p.akun_peserta_id = u.id
+		FROM users u
+		LEFT JOIN pendaftaran_magangs p ON p.user_id = u.id
 		LEFT JOIN bidang_magangs b ON b.id = u.bidang_id
-		LEFT JOIN user_manajemens m ON m.id = p.mentor_id
+		LEFT JOIN users m ON m.id = p.mentor_id
 		LEFT JOIN penilaian_magangs pn ON pn.peserta_id = u.id
 		WHERE u.role = 'peserta' AND u.status_akun = 'aktif'
 		ORDER BY u.id DESC
 	`).Scan(&hasil)
+
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
+	for i := range hasil {
+		if meta, ok := teamByUser[hasil[i].PesertaID]; ok {
+			hasil[i].TeamMeta = meta
+		}
+	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Rekap nilai peserta berhasil dimuat", hasil)
 }
@@ -419,6 +613,7 @@ func GetPesertaBimbinganPenilaian(c *gin.Context) {
 		TerisiLogbook         int        `json:"terisi_logbook"`
 		AccLogbook            int        `json:"acc_logbook,omitempty"`
 		PersenLogbook         float64    `json:"persen_logbook"`
+		utils.TeamMeta
 	}
 
 	var hasil []BarisBimbinganPenilaian
@@ -453,8 +648,8 @@ func GetPesertaBimbinganPenilaian(c *gin.Context) {
 			COALESCE(pr_stat.hadir_presensi, 0) AS hadir_presensi,
 			COALESCE(pr_stat.total_poin_presensi, 0) AS total_poin_presensi,
 			COALESCE(pr_stat.terisi_logbook, 0) AS terisi_logbook
-		FROM user_manajemens u
-		JOIN pendaftaran_magangs p ON p.akun_peserta_id = u.id AND p.mentor_id = ?
+		FROM users u
+		JOIN pendaftaran_magangs p ON p.user_id = u.id AND p.mentor_id = ?
 		LEFT JOIN penilaian_magangs pn ON pn.peserta_id = u.id
 		LEFT JOIN (
 			SELECT 
@@ -475,7 +670,11 @@ func GetPesertaBimbinganPenilaian(c *gin.Context) {
 		ORDER BY u.id DESC
 	`, mentorID).Scan(&hasil)
 
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
 	for i := range hasil {
+		if meta, ok := teamByUser[hasil[i].PesertaID]; ok {
+			hasil[i].TeamMeta = meta
+		}
 		hasFile := strings.TrimSpace(hasil[i].FileLaporanAkhir) != ""
 		if !hasFile {
 			hasil[i].StatusLaporanAkhir = "belum_mengunggah"
@@ -508,14 +707,14 @@ func GetPesertaBimbinganPenilaian(c *gin.Context) {
 // Endpoint: GET /api/manajemen/admin/penilaian/:peserta_id (Admin) / GET /api/manajemen/mentor/penilaian/:peserta_id (Mentor)
 func GetDetailPenilaianPeserta(c *gin.Context) {
 	pesertaIDStr := c.Param("peserta_id")
-	var peserta models.UserManajemen
+	var peserta models.User
 	if err := config.DB.Preload("Bidang").First(&peserta, pesertaIDStr).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Peserta tidak ditemukan")
 		return
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	config.DB.Where("akun_peserta_id = ?", peserta.ID).First(&pendaftaran)
+	config.DB.Where("user_id = ?", peserta.ID).Order("id desc").First(&pendaftaran)
 
 	setting, _ := GetOrCreatePengaturanPenilaian(config.DB)
 
@@ -548,7 +747,12 @@ func GetDetailPenilaianPeserta(c *gin.Context) {
 
 	// Hitung otomatis skor administratif terbaru (jika sudah ACC laporan, beri skor 100 untuk komponen laporan)
 	skorLaporanBool := penilaian.LaporanAkhirDisetujui || isLaporanAcc
-	skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataAdmin := HitungSkorAdministratifOtomatis(config.DB, peserta.ID, skorLaporanBool)
+	skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataAdmin, detailKalkulasi := HitungSkorAdministratifDetail(config.DB, peserta.ID, skorLaporanBool)
+
+	// Jika penilaian berstatus 'final', gunakan nilai snapshot terkunci hasil finalisasi mentor
+	if penilaian.StatusPenilaian == "final" {
+		applyLockedDetailNilai(penilaian.DetailNilai, penilaian.NilaiAdministratif, &skorAbsensi, &skorLogbook, &skorTugas, &skorLaporan, &rataAdmin, detailKalkulasi)
+	}
 
 	nim := pendaftaran.NpmNim
 	if nim == "" {
@@ -568,7 +772,7 @@ func GetDetailPenilaianPeserta(c *gin.Context) {
 		foto = pendaftaran.FilePasFoto
 	}
 
-	var mentor models.UserManajemen
+	var mentor models.User
 	if pendaftaran.MentorID != nil {
 		config.DB.First(&mentor, *pendaftaran.MentorID)
 	}
@@ -599,13 +803,14 @@ func GetDetailPenilaianPeserta(c *gin.Context) {
 		},
 		"setting": setting,
 		"auto_administratif": gin.H{
-			"skor_absensi": skorAbsensi,
-			"skor_logbook": skorLogbook,
-			"skor_tugas":   skorTugas,
-			"skor_laporan": skorLaporan,
-			"rata_rata":    rataAdmin,
-			"indeks":       func() string { i, _ := HitungIndeksDanPredikat(rataAdmin); return i }(),
-			"predikat":     func() string { _, p := HitungIndeksDanPredikat(rataAdmin); return p }(),
+			"skor_absensi":     skorAbsensi,
+			"skor_logbook":     skorLogbook,
+			"skor_tugas":       skorTugas,
+			"skor_laporan":     skorLaporan,
+			"rata_rata":        rataAdmin,
+			"indeks":           func() string { i, _ := HitungIndeksDanPredikat(rataAdmin); return i }(),
+			"predikat":         func() string { _, p := HitungIndeksDanPredikat(rataAdmin); return p }(),
+			"detail_kalkulasi": detailKalkulasi,
 		},
 		"penilaian": penilaian,
 	})
@@ -622,7 +827,7 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 		return
 	}
 
-	var peserta models.UserManajemen
+	var peserta models.User
 	if err := config.DB.First(&peserta, pesertaIDStr).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Peserta tidak ditemukan")
 		return
@@ -645,12 +850,12 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ?", peserta.ID).First(&pendaftaran).Error; err != nil {
+	if err := config.DB.Where("user_id = ?", peserta.ID).Order("id desc").First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Data pendaftaran peserta tidak ditemukan")
 		return
 	}
 
-	// Validasi Opsi 2: Peserta wajib sudah mengunggah laporan akhir dan disetujui (ACC) mentor
+	// Validasi: Peserta wajib sudah mengunggah laporan akhir dan disetujui (ACC) mentor
 	hasLaporanFile := strings.TrimSpace(pendaftaran.FileLaporanAkhir) != ""
 	var cekPenilaian models.PenilaianMagang
 	hasPenilaian := (config.DB.Where("peserta_id = ?", peserta.ID).First(&cekPenilaian).Error == nil)
@@ -695,6 +900,23 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 		status = "final"
 	}
 
+	catatanClean := strings.TrimSpace(input.CatatanMentor)
+	catatanRunes := []rune(catatanClean)
+	if status == "final" {
+		if len(catatanRunes) < 15 {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Catatan evaluasi mentor wajib diisi minimal 15 karakter sebelum melakukan finalisasi nilai")
+			return
+		}
+		if len(catatanRunes) > 500 {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Catatan evaluasi mentor maksimal 500 karakter agar format cetak lembar rapor A4 tetap rapi dan tidak terpotong")
+			return
+		}
+	} else if len(catatanRunes) > 500 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Catatan evaluasi mentor maksimal 500 karakter")
+		return
+	}
+	input.CatatanMentor = catatanClean
+
 	var penilaian models.PenilaianMagang
 	err := config.DB.Where("peserta_id = ?", peserta.ID).First(&penilaian).Error
 	if err != nil {
@@ -725,11 +947,11 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 		}
 		if input.LaporanAkhirDisetujui {
 			_ = config.DB.Model(&models.PendaftaranMagang{}).
-				Where("akun_peserta_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != ''", peserta.ID).
+				Where("user_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != ''", peserta.ID).
 				Update("status_laporan_akhir", "disetujui")
 		} else {
 			_ = config.DB.Model(&models.PendaftaranMagang{}).
-				Where("akun_peserta_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != '' AND status_laporan_akhir = 'disetujui'", peserta.ID).
+				Where("user_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != '' AND status_laporan_akhir = 'disetujui'", peserta.ID).
 				Update("status_laporan_akhir", "menunggu_review")
 		}
 	} else {
@@ -759,11 +981,11 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 		}
 		if input.LaporanAkhirDisetujui {
 			_ = config.DB.Model(&models.PendaftaranMagang{}).
-				Where("akun_peserta_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != ''", peserta.ID).
+				Where("user_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != ''", peserta.ID).
 				Update("status_laporan_akhir", "disetujui")
 		} else {
 			_ = config.DB.Model(&models.PendaftaranMagang{}).
-				Where("akun_peserta_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != '' AND status_laporan_akhir = 'disetujui'", peserta.ID).
+				Where("user_id = ? AND file_laporan_akhir IS NOT NULL AND file_laporan_akhir != '' AND status_laporan_akhir = 'disetujui'", peserta.ID).
 				Update("status_laporan_akhir", "menunggu_review")
 		}
 	}
@@ -798,7 +1020,7 @@ func SimpanPenilaianPeserta(c *gin.Context) {
 	if status == "final" {
 		go func(pID uint, namaPeserta string, na float64, prd string, penID uint) {
 			var pendaftaran models.PendaftaranMagang
-			config.DB.Where("akun_peserta_id = ?", pID).Order("id desc").First(&pendaftaran)
+			config.DB.Where("user_id = ?", pID).Order("id desc").First(&pendaftaran)
 			instansi := pendaftaran.AsalKampus
 			if instansi == "" {
 				instansi = pendaftaran.AsalSekolah
@@ -844,16 +1066,16 @@ func GetNilaiSaya(c *gin.Context) {
 		return
 	}
 
-	var peserta models.UserManajemen
+	var peserta models.User
 	if err := config.DB.First(&peserta, pesertaID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data peserta tidak ditemukan")
 		return
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	config.DB.Where("akun_peserta_id = ?", peserta.ID).First(&pendaftaran)
+	config.DB.Where("user_id = ?", peserta.ID).Order("id desc").First(&pendaftaran)
 
-	var mentor models.UserManajemen
+	var mentor models.User
 	if pendaftaran.MentorID != nil {
 		config.DB.First(&mentor, *pendaftaran.MentorID)
 	}
@@ -916,6 +1138,15 @@ func GetNilaiSaya(c *gin.Context) {
 		fotoPeserta = pendaftaran.FilePasFoto
 	}
 
+	// Hitung rincian detail kalkulasi administratif untuk transparansi audit rapor peserta
+	skorLaporanBool := penilaian.LaporanAkhirDisetujui
+	skorAbsensi, skorLogbook, skorTugas, skorLaporan, rataAdmin, detailKalkulasi := HitungSkorAdministratifDetail(config.DB, peserta.ID, skorLaporanBool)
+
+	// Jika penilaian berstatus 'final', gunakan nilai snapshot terkunci hasil finalisasi mentor
+	if penilaian.StatusPenilaian == "final" {
+		applyLockedDetailNilai(penilaian.DetailNilai, penilaian.NilaiAdministratif, &skorAbsensi, &skorLogbook, &skorTugas, &skorLaporan, &rataAdmin, detailKalkulasi)
+	}
+
 	utils.SuccessResponse(c, http.StatusOK, "Transkrip nilai berhasil dimuat", gin.H{
 		"sudah_dinilai": true,
 		"peserta": gin.H{
@@ -953,6 +1184,14 @@ func GetNilaiSaya(c *gin.Context) {
 			"ttd_pejabat":     suratSetting.FileTtd,
 		},
 		"penilaian": penilaian,
+		"auto_administratif": gin.H{
+			"skor_absensi":     skorAbsensi,
+			"skor_logbook":     skorLogbook,
+			"skor_tugas":       skorTugas,
+			"skor_laporan":     skorLaporan,
+			"rata_rata":        rataAdmin,
+			"detail_kalkulasi": detailKalkulasi,
+		},
 	})
 }
 
@@ -1233,6 +1472,12 @@ func UploadFileTemplateRapor(c *gin.Context) {
 	allowed := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".svg": true}
 	if !allowed[ext] {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Format file harus PNG, JPG, JPEG, atau SVG")
+		return
+	}
+
+	const maxTemplateRaporSize = 2 << 20 // 2 MB
+	if file.Size > maxTemplateRaporSize {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 

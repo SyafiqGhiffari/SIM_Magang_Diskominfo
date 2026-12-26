@@ -11,8 +11,8 @@ import "time"
 type PengajuanIzin struct {
 	ID uint `gorm:"primaryKey" json:"id"`
 
-	PesertaID uint          `gorm:"not null;index" json:"peserta_id"`
-	Peserta   UserManajemen `gorm:"foreignKey:PesertaID" json:"peserta,omitempty"`
+	PesertaID uint `gorm:"not null;index" json:"peserta_id"`
+	Peserta   User `gorm:"foreignKey:PesertaID" json:"peserta,omitempty"`
 
 	Jenis          string `gorm:"type:enum('izin','sakit');not null" json:"jenis"`
 	TanggalMulai   string `gorm:"type:date;not null;index" json:"tanggal_mulai"`
@@ -25,8 +25,8 @@ type PengajuanIzin struct {
 	CatatanMentor string `gorm:"type:text" json:"catatan_mentor"`
 
 	// Mentor yang memproses pengajuan
-	DiprosesOlehID *uint          `json:"diproses_oleh_id"`
-	DiprosesOleh   *UserManajemen `gorm:"foreignKey:DiprosesOlehID" json:"diproses_oleh,omitempty"`
+	DiprosesOlehID *uint      `json:"diproses_oleh_id"`
+	DiprosesOleh   *User      `gorm:"foreignKey:DiprosesOlehID" json:"diproses_oleh,omitempty"`
 	DiprosesPada   *time.Time     `json:"diproses_pada"`
 
 	CreatedAt time.Time `json:"created_at"`

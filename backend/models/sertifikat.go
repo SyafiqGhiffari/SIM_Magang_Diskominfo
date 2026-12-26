@@ -5,9 +5,9 @@ import "time"
 type Sertifikat struct {
 	ID uint `gorm:"primaryKey" json:"id"`
 
-	// Penerima = akun peserta (UserManajemen role=peserta). 1 peserta = 1 sertifikat.
-	AkunPesertaID uint          `gorm:"not null;uniqueIndex" json:"akun_peserta_id"`
-	AkunPeserta   UserManajemen `gorm:"foreignKey:AkunPesertaID" json:"akun_peserta,omitempty"`
+	// Penerima = akun peserta (User role=peserta). 1 peserta = 1 sertifikat.
+	AkunPesertaID uint `gorm:"not null;uniqueIndex" json:"akun_peserta_id"`
+	AkunPeserta   User `gorm:"foreignKey:AkunPesertaID" json:"akun_peserta,omitempty"`
 
 	// Nomor sertifikat — diinput manual oleh admin
 	NomorSertifikat string `gorm:"type:varchar(150);not null" json:"nomor_sertifikat"`

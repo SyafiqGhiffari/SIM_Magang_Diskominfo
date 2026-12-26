@@ -4,12 +4,10 @@
 //
 // File ini merupakan pusat konfigurasi seluruh endpoint API backend (Gin Framework).
 // Rute diorganisasi secara modular berdasarkan domain dan hak akses (Role):
-// 1. setupPublicRoutes     : Akses umum tanpa login (Landing Page, FAQ, Master Bidang)
-// 2. setupPendaftaranRoutes: Alur calon peserta magang (Registrasi, Formulir, Status, Chat)
-// 3. setupManajemenRoutes  : Alur portal internal manajemen (Auth, Profil, Notifikasi)
-//    ├── setupMentorRoutes : [ROLE: MENTOR] - Bimbingan, Presensi, Tugas, Penilaian, Laporan
-//    ├── setupPesertaRoutes: [ROLE: PESERTA] - Presensi Geofence, Logbook, Tugas, Sertifikat
-//    └── setupAdminRoutes  : [ROLE: ADMIN] - Kelola Akun, Seleksi, Master Data, Surat, Sertifikat
+// 1. setupPublicRoutes      : Akses umum tanpa login (Landing Page, FAQ, Master Bidang)
+// 2. setupAuthRoutes        : Autentikasi & profil terpadu (semua role pada tabel `users`)
+// 3. setupPendaftaranRoutes : Alur formulir pendaftaran, revisi, status, & live chat
+// 4. setupManajemenRoutes   : Alur manajemen internal (Admin, Mentor, Peserta)
 // ==============================================================================
 
 package routes
@@ -28,10 +26,13 @@ func SetupRoutes(router *gin.Engine) {
 	// 1. Rute Publik (Landing page, status admin chat, FAQ)
 	setupPublicRoutes(api)
 
-	// 2. Rute Portal Web Pendaftaran Magang
+	// 2. Rute Autentikasi & Akun Terpadu (Pendaftar, Peserta, Mentor, Admin)
+	setupAuthRoutes(api)
+
+	// 3. Rute Portal Pendaftaran Magang (Formulir, Status, Chat)
 	setupPendaftaranRoutes(api)
 
-	// 3. Rute Portal Web Manajemen (Admin, Mentor, Peserta)
+	// 4. Rute Portal Manajemen (Admin, Mentor, Peserta)
 	setupManajemenRoutes(api)
 }
 
@@ -39,426 +40,437 @@ func SetupRoutes(router *gin.Engine) {
 // 1. RUTE PUBLIK (AKSES TERBUKA TANPA AUTENTIKASI)
 // ==============================================================================
 func setupPublicRoutes(api *gin.RouterGroup) {
-	// Status online admin (untuk indikator aktif di widget chat landing page)
 	api.GET("/chat/admin-status", controllers.GetAdminOnlineStatus)
-
-	// Master data bidang magang yang terbuka untuk pendaftaran publik
 	api.GET("/bidang", controllers.GetPublicBidang)
-
-	// Konten agregat landing page (identitas, hero slide, benefit, alur, kuota)
 	api.GET("/landing", controllers.GetLandingPublik)
 
-	// Tanya jawab umum (FAQ) landing page
-	api.GET("/faq", controllers.GetFaqPublik)              // Ambil daftar FAQ publik (filter ?kategori= & ?cari=)
-	api.POST("/faq/saran", controllers.SaranFaqPublik)     // Saran otomatis saat calon peserta mengetik pertanyaan
-	api.POST("/faq/ask", controllers.KirimPertanyaanPublik) // Kirim pertanyaan baru jika tidak ditemukan di FAQ
+	api.GET("/faq", controllers.GetFaqPublik)
+	api.POST("/faq/saran", controllers.SaranFaqPublik)
+	api.POST("/faq/ask", controllers.KirimPertanyaanPublik)
 }
 
 // ==============================================================================
-// 2. RUTE PORTAL WEB PENDAFTARAN CALON PESERTA
+// 2. RUTE AUTENTIKASI & AKUN TERPADU (TABEL TUNGGAL `users`)
+// ==============================================================================
+func setupAuthRoutes(api *gin.RouterGroup) {
+	authPublic := api.Group("/auth")
+	{
+		authPublic.POST("/register", controllers.Register)
+		authPublic.POST("/login", controllers.Login)
+		authPublic.POST("/forgot-password", controllers.RequestForgotPassword)
+		authPublic.POST("/reset-password", controllers.ResetPassword)
+	}
+
+	authProtected := api.Group("/auth", middlewares.AuthMiddleware())
+	{
+		authProtected.POST("/logout", controllers.Logout)
+		authProtected.POST("/ping", controllers.Ping)
+		authProtected.PUT("/ganti-password", controllers.GantiPassword)
+		authProtected.GET("/riwayat-login", controllers.GetRiwayatLogin)
+		authProtected.GET("/me", controllers.GetProfilSaya)
+		authProtected.PUT("/me", controllers.UpdateProfilSaya)
+		authProtected.POST("/upload-foto", controllers.UploadFotoProfilSaya)
+		authProtected.DELETE("/hapus-foto", controllers.HapusFotoProfilSaya)
+		authProtected.POST("/request-ganti-email", controllers.RequestGantiEmail)
+		authProtected.POST("/verifikasi-ganti-email", controllers.VerifikasiGantiEmail)
+		authProtected.GET("/profile", func(c *gin.Context) {
+			c.JSON(200, gin.H{
+				"success": true,
+				"message": "Profile berhasil diakses",
+				"data": gin.H{
+					"user_id": c.GetFloat64("user_id"),
+					"email":   c.GetString("email"),
+					"role":    c.GetString("role"),
+				},
+			})
+		})
+	}
+}
+
+// ==============================================================================
+// 3. RUTE PENDAFTARAN MAGANG (CALON PESERTA / PENDAFTAR)
 // ==============================================================================
 func setupPendaftaranRoutes(api *gin.RouterGroup) {
 	pendaftaran := api.Group("/pendaftaran")
 
-	// ── 2.1 Rute Tamu / Belum Login (Guest) ──
-	pendaftaran.POST("/register", controllers.RegisterPendaftaran)             // Registrasi akun pendaftar baru
-	pendaftaran.POST("/login", controllers.LoginPendaftaran)                   // Autentikasi login pendaftar
-	pendaftaran.POST("/forgot-password", controllers.RequestForgotPassword)   // Permintaan link reset password via email
-	pendaftaran.POST("/reset-password", controllers.ResetPassword)             // Eksekusi reset password via token email
+	// Alias kompatibilitas endpoint tamu pendaftaran
+	pendaftaran.POST("/register", controllers.Register)
+	pendaftaran.POST("/login", controllers.Login)
+	pendaftaran.POST("/forgot-password", controllers.RequestForgotPassword)
+	pendaftaran.POST("/reset-password", controllers.ResetPassword)
 
-	// ── 2.2 Rute Terautentikasi Calon Peserta ──
-	auth := pendaftaran.Group("", middlewares.AuthMiddleware("pendaftaran"))
+	auth := pendaftaran.Group("", middlewares.AuthMiddleware())
 	{
-		// Sesi & Keamanan Akun
-		auth.POST("/logout", controllers.LogoutPendaftaran)                       // Keluar dari sesi login
-		auth.POST("/ping", controllers.PingPendaftaran)                           // Cek validitas token sesi
-		auth.PUT("/ganti-password", controllers.GantiPasswordPendaftaran)         // Ubah password akun
-		auth.GET("/riwayat-login", controllers.GetRiwayatLoginPendaftaran)        // Riwayat login akun
+		// Alias kompatibilitas profil & sesi
+		auth.POST("/logout", controllers.Logout)
+		auth.POST("/ping", controllers.Ping)
+		auth.PUT("/ganti-password", controllers.GantiPassword)
+		auth.GET("/riwayat-login", controllers.GetRiwayatLogin)
+		auth.GET("/me", controllers.GetProfilSaya)
+		auth.PUT("/update-profil", controllers.UpdateProfilSaya)
+		auth.POST("/upload-foto", controllers.UploadFotoProfilSaya)
+		auth.DELETE("/hapus-foto", controllers.HapusFotoProfilSaya)
+		auth.POST("/request-ganti-email", controllers.RequestGantiEmail)
+		auth.POST("/verifikasi-ganti-email", controllers.VerifikasiGantiEmail)
 
-		// Informasi & Pengaturan Profil
-		auth.GET("/profile", func(c *gin.Context) {                              // Data ringkas token sesi
-			c.JSON(200, gin.H{
-				"success": true,
-				"message": "Profile pendaftaran berhasil diakses",
-				"data": gin.H{
-					"user_id":   c.GetFloat64("user_id"),
-					"email":     c.GetString("email"),
-					"role":      c.GetString("role"),
-					"auth_type": c.GetString("auth_type"),
-				},
-			})
-		})
-		auth.GET("/me", controllers.GetProfilPendaftaran)                         // Profil lengkap calon peserta
-		auth.PUT("/update-profil", controllers.UpdateProfilPendaftaran)           // Perbarui nama, no hp, institusi
-		auth.POST("/upload-foto", controllers.UploadFotoProfilPendaftaran)        // Unggah foto profil
-		auth.DELETE("/hapus-foto", controllers.HapusFotoProfilPendaftaran)        // Hapus foto profil
-		auth.POST("/request-ganti-email", controllers.RequestGantiEmail)          // Request kode OTP ganti email
-		auth.POST("/verifikasi-ganti-email", controllers.VerifikasiGantiEmail)    // Verifikasi OTP ganti email
-
-		// Formulir & Pengajuan Magang
-		auth.POST("/magang", controllers.CreatePendaftaranMagang)                 // Kirim berkas pendaftaran magang baru
-		auth.GET("/magang/status", controllers.GetStatusPendaftaranSaya)          // Cek status seleksi pendaftaran saya
-		auth.PUT("/magang/revisi", controllers.RevisiDokumenPendaftaranMagang)    // Unggah revisi berkas pendaftaran
-
-		// Denyut Keberadaan (Heartbeat status online)
-		auth.PUT("/denyut", controllers.PesertaDenyut)
-
-		// Layanan Chat & Bantuan Bimbingan Pendaftar
-		chat := auth.Group("/chat")
+		// Formulir & Pengajuan Magang (khusus calon pendaftar)
+		pendaftarOnly := auth.Group("", middlewares.RoleMiddleware("pendaftar"))
 		{
-			chat.POST("/session", controllers.GetOrCreateChatSession)              // Buat / ambil sesi chat aktif
-			chat.GET("/messages", controllers.GetChatMessages)                    // Muat pesan dalam sesi chat
-			chat.POST("/message", controllers.SendChatMessage)                    // Kirim pesan teks (+ auto reply bot)
-			chat.GET("/unread", controllers.GetChatUnreadCount)                   // Hitung pesan belum dibaca
-			chat.GET("/faq", controllers.GetPublicFAQ)                            // Daftar FAQ cepat dalam widget chat
-			chat.GET("/quick-actions", controllers.GetQuickActions)               // Tombol aksi cepat interaktif
-			chat.POST("/quick-action/:id", controllers.UseQuickAction)            // Gunakan aksi cepat ke dalam chat
-			chat.POST("/saran/:id", controllers.BukaSaranFAQ)                     // Buka saran jawaban FAQ
-			chat.POST("/faq/:id/feedback", controllers.KirimFeedbackFAQ)          // Nilai jawaban bot (suka/tidak suka)
-			chat.POST("/lampiran", controllers.PesertaKirimLampiran)              // Kirim file / gambar lampiran chat
+			pendaftarOnly.POST("/magang", controllers.CreatePendaftaranMagang)
+			pendaftarOnly.PUT("/magang/revisi", controllers.RevisiDokumenPendaftaranMagang)
+
+			kelompok := pendaftarOnly.Group("/kelompok")
+			{
+				kelompok.GET("/draft", controllers.GetDraftKelompok)
+				kelompok.POST("/draft/info", controllers.SaveDraftInfoKelompok)
+				kelompok.POST("/draft/anggota/:urutan", controllers.SaveDraftAnggotaKelompok)
+				kelompok.POST("/ajukan", controllers.AjukanKelompok)
+				kelompok.DELETE("/draft", controllers.DeleteDraftKelompok)
+				kelompok.PUT("/revisi", controllers.RevisiDokumenKelompok)
+			}
+		}
+
+		// Status pendaftaran, heartbeat & live chat (tetap dapat dibaca bila baru saja diterima)
+		pendaftarAtauPeserta := auth.Group("", middlewares.RoleMiddleware("pendaftar", "peserta"))
+		{
+			pendaftarAtauPeserta.GET("/magang/status", controllers.GetStatusPendaftaranSaya)
+			pendaftarAtauPeserta.PUT("/denyut", controllers.PesertaDenyut)
+
+			chat := pendaftarAtauPeserta.Group("/chat")
+			{
+				chat.POST("/session", controllers.GetOrCreateChatSession)
+				chat.GET("/messages", controllers.GetChatMessages)
+				chat.POST("/message", controllers.SendChatMessage)
+				chat.GET("/unread", controllers.GetChatUnreadCount)
+				chat.GET("/faq", controllers.GetPublicFAQ)
+				chat.GET("/quick-actions", controllers.GetQuickActions)
+				chat.POST("/quick-action/:id", controllers.UseQuickAction)
+				chat.POST("/saran/:id", controllers.BukaSaranFAQ)
+				chat.POST("/faq/:id/feedback", controllers.KirimFeedbackFAQ)
+				chat.POST("/lampiran", controllers.PesertaKirimLampiran)
+			}
 		}
 	}
 }
 
 // ==============================================================================
-// 3. RUTE PORTAL WEB MANAJEMEN INTERNAL (ADMIN, MENTOR, PESERTA)
+// 4. RUTE MANAJEMEN INTERNAL (ADMIN, MENTOR, PESERTA)
 // ==============================================================================
 func setupManajemenRoutes(api *gin.RouterGroup) {
 	manajemen := api.Group("/manajemen")
 
-	// ── 3.1 Rute Tamu Manajemen (Guest) ──
-	manajemen.POST("/register", controllers.RegisterManajemen)                                 // Registrasi user manajemen
-	manajemen.POST("/login", controllers.LoginManajemen)                                       // Login portal manajemen
-	manajemen.POST("/forgot-password", controllers.RequestForgotPasswordManajemen)             // Permintaan reset password
-	manajemen.POST("/reset-password", controllers.ResetPasswordManajemen)                     // Eksekusi reset password
+	// Alias kompatibilitas endpoint tamu manajemen
+	manajemen.POST("/register", controllers.RegisterManajemen)
+	manajemen.POST("/login", controllers.Login)
+	manajemen.POST("/forgot-password", controllers.RequestForgotPassword)
+	manajemen.POST("/reset-password", controllers.ResetPassword)
 
-	// ── 3.2 Rute Terautentikasi Manajemen Bersama (Semua Role: Admin, Mentor, Peserta) ──
-	auth := manajemen.Group("", middlewares.AuthMiddleware("manajemen"))
+	auth := manajemen.Group("", middlewares.AuthMiddleware(), middlewares.RoleMiddleware("admin", "mentor", "peserta"))
 	{
-		// Sesi & Keamanan Akun
-		auth.POST("/logout", controllers.LogoutManajemen)                                      // Keluar dari portal
-		auth.POST("/ping", controllers.PingManajemen)                                          // Ping sesi login
-		auth.PUT("/ganti-password", controllers.GantiPasswordManajemen)                        // Ubah sandi akun
-		auth.GET("/riwayat-login", controllers.GetRiwayatLoginManajemen)                       // Riwayat aktivitas login
+		// Alias kompatibilitas profil & sesi
+		auth.POST("/logout", controllers.Logout)
+		auth.POST("/ping", controllers.Ping)
+		auth.PUT("/ganti-password", controllers.GantiPassword)
+		auth.GET("/riwayat-login", controllers.GetRiwayatLogin)
+		auth.GET("/me", controllers.GetProfilSaya)
+		auth.PUT("/me", controllers.UpdateProfilSaya)
+		auth.POST("/upload-foto", controllers.UploadFotoProfilSaya)
+		auth.DELETE("/hapus-foto", controllers.HapusFotoProfilSaya)
+		auth.POST("/request-ganti-email", controllers.RequestGantiEmail)
+		auth.POST("/verifikasi-ganti-email", controllers.VerifikasiGantiEmail)
 
-		// Profil Akun Manajemen
-		auth.GET("/profile", func(c *gin.Context) {                                           // Data ringkas token sesi
-			c.JSON(200, gin.H{
-				"success": true,
-				"message": "Profile manajemen berhasil diakses",
-				"data": gin.H{
-					"user_id":   c.GetFloat64("user_id"),
-					"email":     c.GetString("email"),
-					"role":      c.GetString("role"),
-					"auth_type": c.GetString("auth_type"),
-				},
-			})
-		})
-		auth.GET("/me", controllers.GetProfilManajemen)                                        // Profil lengkap user login
-		auth.PUT("/me", controllers.UpdateProfilManajemen)                                     // Perbarui profil
-		auth.POST("/upload-foto", controllers.UploadFotoProfilManajemen)                       // Unggah foto profil
-		auth.DELETE("/hapus-foto", controllers.HapusFotoProfilManajemen)                       // Hapus foto profil
-		auth.POST("/request-ganti-email", controllers.RequestGantiEmailManajemen)              // Request OTP ganti email
-		auth.POST("/verifikasi-ganti-email", controllers.VerifikasiGantiEmailManajemen)        // Verifikasi OTP ganti email
-
-		// Data Referensi Umum (Bisa diakses seluruh role manajemen)
-		auth.GET("/template-rapor/aktif", controllers.GetTemplateRaporAktif)                  // Template rapor aktif
-		auth.GET("/hari-libur", controllers.GetAllHariLibur)                                   // Kalender hari libur operasional
-		auth.GET("/jam-kerja", controllers.GetAllJamKerja)                                     // Jam kerja resmi kantor
+		// Data Referensi Umum
+		auth.GET("/template-rapor/aktif", controllers.GetTemplateRaporAktif)
+		auth.GET("/hari-libur", controllers.GetAllHariLibur)
+		auth.GET("/jam-kerja", controllers.GetAllJamKerja)
 
 		// Modul Notifikasi In-App Bersama
 		setupNotifikasiRoutes(auth)
 
-		// ── 3.3 Sub-Modul Role Mentor ──
+		// Sub-Modul Role Mentor
 		setupMentorRoutes(auth)
 
-		// ── 3.4 Sub-Modul Role Peserta Magang ──
+		// Sub-Modul Role Peserta Magang
 		setupPesertaRoutes(auth)
 
-		// ── 3.5 Sub-Modul Role Admin / Pengelola Sistem ──
+		// Sub-Modul Role Admin / Pengelola Sistem
 		setupAdminRoutes(auth)
 	}
 }
 
 // ==============================================================================
-// 4. SUB-MODUL NOTIFIKASI IN-APP (BERSAMA)
+// 5. SUB-MODUL NOTIFIKASI IN-APP (BERSAMA)
 // ==============================================================================
 func setupNotifikasiRoutes(rg *gin.RouterGroup) {
 	notif := rg.Group("/notifikasi")
 	{
-		notif.GET("", controllers.GetNotifikasiSaya)                      // Daftar notifikasi pengguna login
-		notif.GET("/unread-count", controllers.GetUnreadNotifikasiCount)   // Hitung jumlah notifikasi belum dibaca
-		notif.PUT("/:id/baca", controllers.BacaNotifikasi)                 // Tandai satu notifikasi telah dibaca
-		notif.PUT("/semua/baca", controllers.BacaSemuaNotifikasi)          // Tandai seluruh notifikasi telah dibaca
-		notif.DELETE("/semua/hapus", controllers.HapusSemuaNotifikasi)     // Hapus seluruh notifikasi saya
-		notif.DELETE("/:id", controllers.HapusNotifikasi)                  // Hapus satu notifikasi
-		notif.POST("/test", controllers.KirimNotifikasiTest)               // Simulasi pengiriman notifikasi test
+		notif.GET("", controllers.GetNotifikasiSaya)
+		notif.GET("/unread-count", controllers.GetUnreadNotifikasiCount)
+		notif.PUT("/:id/baca", controllers.BacaNotifikasi)
+		notif.PUT("/semua/baca", controllers.BacaSemuaNotifikasi)
+		notif.DELETE("/semua/hapus", controllers.HapusSemuaNotifikasi)
+		notif.DELETE("/:id", controllers.HapusNotifikasi)
+		notif.POST("/test", controllers.KirimNotifikasiTest)
 	}
 }
 
 // ==============================================================================
-// 5. SUB-MODUL ROLE MENTOR PEMBIMBING
+// 6. SUB-MODUL ROLE MENTOR PEMBIMBING
 // ==============================================================================
 func setupMentorRoutes(rg *gin.RouterGroup) {
 	mentor := rg.Group("/mentor", middlewares.RoleMiddleware("mentor"))
 	{
-		// Cek Akses Dashboard Mentor
 		mentor.GET("/dashboard", func(c *gin.Context) {
 			c.JSON(200, gin.H{"success": true, "message": "Dashboard mentor berhasil diakses"})
 		})
 
-		// Antrean Bimbingan & Daftar Peserta
-		mentor.GET("/antrean/hitungan", controllers.GetHitunganAntreanMentor)                  // Hitungan badge antrean tugas/izin
-		mentor.GET("/peserta", controllers.GetPesertaBimbinganSaya)                            // Daftar peserta bimbingan aktif
+		mentor.GET("/antrean/hitungan", controllers.GetHitunganAntreanMentor)
+		mentor.GET("/peserta", controllers.GetPesertaBimbinganSaya)
 
-		// Monitoring Presensi & Persetujuan Izin Peserta
-		mentor.GET("/presensi", controllers.GetPresensiMentor)                                 // Daftar log presensi peserta
-		mentor.GET("/presensi/statistik", controllers.GetStatistikPresensiMentor)              // Statistik kehadiran peserta
-		mentor.PUT("/presensi/:id", controllers.UpdatePresensiMentor)                          // Koreksi status presensi peserta
-		mentor.GET("/pengajuan-izin", controllers.GetPengajuanIzinMentor)                      // Daftar pengajuan izin peserta
-		mentor.GET("/pengajuan-izin/statistik", controllers.GetStatistikPengajuanIzinMentor)  // Statistik izin/sakit
-		mentor.PUT("/pengajuan-izin/:id", controllers.ProsesPengajuanIzinMentor)               // Setujui / tolak pengajuan izin
+		mentor.GET("/presensi", controllers.GetPresensiMentor)
+		mentor.GET("/presensi/statistik", controllers.GetStatistikPresensiMentor)
+		mentor.PUT("/presensi/:id/verifikasi-mode", controllers.VerifikasiModePresensiMentor)
+		mentor.PUT("/presensi/:id", controllers.UpdatePresensiMentor)
+		mentor.GET("/jadwal-mode-kerja", controllers.GetJadwalModeKerjaMentor)
+		mentor.PUT("/jadwal-mode-kerja", controllers.SimpanJadwalModeKerjaMentor)
+		mentor.GET("/pengajuan-izin", controllers.GetPengajuanIzinMentor)
+		mentor.GET("/pengajuan-izin/statistik", controllers.GetStatistikPengajuanIzinMentor)
+		mentor.PUT("/pengajuan-izin/:id", controllers.ProsesPengajuanIzinMentor)
 
-		// Penilaian Aspek Teknis & Non-Teknis Peserta Bimbingan
-		mentor.GET("/penilaian", controllers.GetPesertaBimbinganPenilaian)                      // Ringkasan status penilaian bimbingan
-		mentor.GET("/penilaian/:peserta_id", controllers.GetDetailPenilaianPeserta)            // Form detail nilai peserta
-		mentor.POST("/penilaian/:peserta_id", controllers.SimpanPenilaianPeserta)              // Simpan evaluasi nilai peserta
+		mentor.GET("/penilaian", controllers.GetPesertaBimbinganPenilaian)
+		mentor.GET("/penilaian/:peserta_id", controllers.GetDetailPenilaianPeserta)
+		mentor.POST("/penilaian/:peserta_id", controllers.SimpanPenilaianPeserta)
 
-		// Materi Pembelajaran Bimbingan Mentor
-		mentor.GET("/materi", controllers.GetMateriMentor)                                     // Daftar materi buatan mentor
-		mentor.GET("/materi/kategori", controllers.GetKategoriMateri)                          // Kategori materi bimbingan
-		mentor.POST("/materi/kategori", controllers.CreateKategoriMateri)                      // Tambah kategori materi baru
-		mentor.PUT("/materi/kategori/:id", controllers.UpdateKategoriMateri)                  // Ubah kategori materi
-		mentor.DELETE("/materi/kategori/:id", controllers.DeleteKategoriMateri)               // Hapus kategori materi
-		mentor.GET("/materi/peserta-bimbingan", controllers.GetPesertaBimbinganUntukMateri)    // Opsi target peserta materi
-		mentor.POST("/materi", controllers.CreateMateriMentor)                                 // Terbitkan materi pembelajaran baru
-		mentor.PUT("/materi/:id", controllers.UpdateMateriMentor)                              // Perbarui materi pembelajaran
-		mentor.DELETE("/materi/:id", controllers.DeleteMateriMentor)                           // Hapus materi pembelajaran
+		mentor.GET("/materi", controllers.GetMateriMentor)
+		mentor.GET("/materi/kategori", controllers.GetKategoriMateri)
+		mentor.POST("/materi/kategori", controllers.CreateKategoriMateri)
+		mentor.PUT("/materi/kategori/:id", controllers.UpdateKategoriMateri)
+		mentor.DELETE("/materi/kategori/:id", controllers.DeleteKategoriMateri)
+		mentor.GET("/materi/peserta-bimbingan", controllers.GetPesertaBimbinganUntukMateri)
+		mentor.POST("/materi", controllers.CreateMateriMentor)
+		mentor.PUT("/materi/:id", controllers.UpdateMateriMentor)
+		mentor.DELETE("/materi/:id", controllers.DeleteMateriMentor)
 
-		// Penugasan Magang & Kuis Interaktif
-		mentor.GET("/tugas", controllers.GetTugasMentor)                                       // Daftar tugas & kuis buatan mentor
-		mentor.GET("/tugas/peserta-bimbingan", controllers.GetPesertaBimbinganUntukTugas)      // Opsi target peserta penugasan
-		mentor.POST("/tugas", controllers.CreateTugasMentor)                                   // Buat penugasan / kuis baru
-		mentor.PUT("/tugas/:id", controllers.UpdateTugasMentor)                                // Perbarui penugasan / kuis
-		mentor.DELETE("/tugas/:id", controllers.DeleteTugasMentor)                             // Hapus tugas & berkas lampirannya
-		mentor.GET("/tugas/:id/pengumpulan", controllers.GetPengumpulanTugasMentor)            // Lihat hasil kumpul tugas peserta
-		mentor.POST("/tugas/pengumpulan/:pengumpulan_id/review", controllers.ReviewPengumpulanTugasMentor) // Nilai / beri revisi tugas
-		mentor.POST("/tugas/nilai-nol", controllers.SetNilaiNolTugasMentor)                    // Tetapkan nilai 0 bagi yang lewat batas
+		mentor.GET("/tugas", controllers.GetTugasMentor)
+		mentor.GET("/tugas/peserta-bimbingan", controllers.GetPesertaBimbinganUntukTugas)
+		mentor.POST("/tugas", controllers.CreateTugasMentor)
+		mentor.PUT("/tugas/:id", controllers.UpdateTugasMentor)
+		mentor.DELETE("/tugas/:id", controllers.DeleteTugasMentor)
+		mentor.GET("/tugas/:id/pengumpulan", controllers.GetPengumpulanTugasMentor)
+		mentor.POST("/tugas/pengumpulan/:pengumpulan_id/review", controllers.ReviewPengumpulanTugasMentor)
+		mentor.POST("/tugas/nilai-nol", controllers.SetNilaiNolTugasMentor)
 
-		// Verifikasi Laporan Akhir Magang
-		mentor.GET("/laporan-akhir", controllers.GetLaporanAkhirMentor)                        // Daftar laporan akhir bimbingan
-		mentor.POST("/laporan-akhir/:pendaftaran_id/verifikasi", controllers.VerifikasiLaporanAkhirMentor) // ACC / minta revisi laporan
-		mentor.POST("/laporan-akhir/:pendaftaran_id/pengingat", controllers.KirimPengingatLaporanMentor)   // Kirim email pengingat laporan
+		mentor.GET("/laporan-akhir", controllers.GetLaporanAkhirMentor)
+		mentor.POST("/laporan-akhir/:pendaftaran_id/verifikasi", controllers.VerifikasiLaporanAkhirMentor)
+		mentor.POST("/laporan-akhir/:pendaftaran_id/pengingat", controllers.KirimPengingatLaporanMentor)
 	}
 }
 
 // ==============================================================================
-// 6. SUB-MODUL ROLE PESERTA MAGANG
+// 7. SUB-MODUL ROLE PESERTA MAGANG
 // ==============================================================================
 func setupPesertaRoutes(rg *gin.RouterGroup) {
 	peserta := rg.Group("/peserta", middlewares.RoleMiddleware("peserta"))
 	{
-		// ── 6.1 Akses Informasi & Riwayat (Terbuka untuk Peserta Aktif & Alumni Selesai Magang) ──
-		peserta.GET("/dashboard", controllers.GetDashboardPeserta)                             // Ringkasan dashboard peserta
-		peserta.GET("/presensi/hari-ini", controllers.GetStatusPresensiHariIni)                // Cek status presensi hari ini
-		peserta.GET("/presensi/riwayat", controllers.GetRiwayatPresensiSaya)                   // Riwayat presensi kehadiran saya
-		peserta.GET("/pengajuan-izin", controllers.GetPengajuanIzinSaya)                       // Riwayat pengajuan izin/sakit saya
-		peserta.GET("/penilaian", controllers.GetNilaiSaya)                                     // Lihat transkrip nilai magang saya
-		peserta.GET("/sertifikat", controllers.GetSertifikatPesertaSaya)                       // Unduh e-sertifikat kelulusan magang
-		peserta.GET("/logbook", controllers.GetLogbookPeserta)                                 // Riwayat catatan logbook kegiatan
-		peserta.GET("/materi", controllers.GetMateriPeserta)                                   // Modul & materi pembelajaran bimbingan
-		peserta.GET("/tugas", controllers.GetTugasPeserta)                                     // Daftar penugasan & kuis magang
-		peserta.GET("/laporan-akhir", controllers.GetLaporanAkhirPeserta)                       // Cek status pengumpulan laporan akhir
-		peserta.POST("/laporan-akhir", controllers.UploadLaporanAkhirPeserta)                  // Unggah dokumen laporan akhir magang
-		peserta.POST("/upload-dokumen", controllers.UploadDokumenPeserta)                      // Unggah dokumen persyaratan profil
+		peserta.GET("/dashboard", controllers.GetDashboardPeserta)
+		peserta.GET("/presensi/hari-ini", controllers.GetStatusPresensiHariIni)
+		peserta.GET("/presensi/riwayat", controllers.GetRiwayatPresensiSaya)
+		peserta.GET("/pengajuan-izin", controllers.GetPengajuanIzinSaya)
+		peserta.GET("/penilaian", controllers.GetNilaiSaya)
+		peserta.GET("/sertifikat", controllers.GetSertifikatPesertaSaya)
+		peserta.GET("/logbook", controllers.GetLogbookPeserta)
+		peserta.GET("/materi", controllers.GetMateriPeserta)
+		peserta.GET("/tugas", controllers.GetTugasPeserta)
+		peserta.GET("/laporan-akhir", controllers.GetLaporanAkhirPeserta)
+		peserta.POST("/laporan-akhir", controllers.UploadLaporanAkhirPeserta)
+		peserta.POST("/upload-dokumen", controllers.UploadDokumenPeserta)
 
-		// ── 6.2 Aksi Harian Khusus Peserta yang Masih Berstatus Magang Aktif ──
 		aktif := peserta.Group("", middlewares.MagangAktifMiddleware())
 		{
-			aktif.POST("/presensi/masuk", controllers.PresensiMasuk)                           // Presensi masuk (selfie + GPS geofence)
-			aktif.POST("/presensi/pulang", controllers.PresensiPulang)                         // Presensi pulang (selfie + GPS geofence)
-			aktif.POST("/pengajuan-izin", controllers.BuatPengajuanIzin)                       // Ajukan permohonan izin / sakit baru
-			aktif.DELETE("/pengajuan-izin/:id", controllers.BatalkanPengajuanIzin)             // Batalkan izin yang masih pending
-			aktif.PUT("/logbook/:id", controllers.UpdateLogbookPeserta)                        // Tulis / perbarui logbook harian
-			aktif.POST("/tugas/:id/kumpul", controllers.KumpulTugasPeserta)                    // Kumpulkan berkas tugas magang
-			aktif.POST("/tugas/:id/kumpul-kuis", controllers.KumpulKuisPeserta)                // Kirim jawaban kuis pilihan ganda
+			aktif.POST("/presensi/masuk", controllers.PresensiMasuk)
+			aktif.POST("/presensi/pulang", controllers.PresensiPulang)
+			aktif.POST("/pengajuan-izin", controllers.BuatPengajuanIzin)
+			aktif.DELETE("/pengajuan-izin/:id", controllers.BatalkanPengajuanIzin)
+			aktif.PUT("/logbook/:id", controllers.UpdateLogbookPeserta)
+			aktif.POST("/tugas/:id/kumpul", controllers.KumpulTugasPeserta)
+			aktif.POST("/tugas/:id/kumpul-kuis", controllers.KumpulKuisPeserta)
 		}
 	}
 }
 
 // ==============================================================================
-// 7. SUB-MODUL ROLE ADMIN / PENGELOLA SISTEM
+// 8. SUB-MODUL ROLE ADMIN / PENGELOLA SISTEM
 // ==============================================================================
 func setupAdminRoutes(rg *gin.RouterGroup) {
 	admin := rg.Group("/admin", middlewares.RoleMiddleware("admin"))
 	{
-		// Cek Akses Dashboard Admin
 		admin.GET("/dashboard", func(c *gin.Context) {
 			c.JSON(200, gin.H{"success": true, "message": "Dashboard admin berhasil diakses"})
 		})
 
-		// Ringkasan Statistik & Antrean Tindakan Admin
-		admin.GET("/dashboard/ringkasan", controllers.GetRingkasanDashboardAdmin)              // Statistik ringkas angka dashboard
-		admin.GET("/antrean/hitungan", controllers.AdminHitunganAntrean)                        // Badge antrean verifikasi tertunda
-		admin.GET("/bantuan/hitungan", controllers.AdminHitunganBantuan)                        // Badge pesan bantuan & FAQ masuk
+		admin.GET("/dashboard/ringkasan", controllers.GetRingkasanDashboardAdmin)
+		admin.GET("/antrean/hitungan", controllers.AdminHitunganAntrean)
+		admin.GET("/bantuan/hitungan", controllers.AdminHitunganBantuan)
 
-		// Kelola Akun Portal Manajemen (Admin & Mentor)
-		admin.GET("/akun", controllers.GetAllUserManajemen)                                     // Daftar seluruh akun manajemen
-		admin.POST("/akun", controllers.RegisterManajemen)                                      // Buat akun admin / mentor baru
-		admin.PUT("/akun/:id", controllers.UpdateUserManajemen)                                 // Edit profil akun manajemen
-		admin.PUT("/akun/:id/status", controllers.UpdateStatusUserManajemen)                    // Aktifkan / nonaktifkan akun
-		admin.PUT("/akun/:id/bidang", controllers.AssignBidangMentor)                           // Tetapkan bidang bimbingan mentor
-		admin.GET("/mentor/:id/peserta", controllers.GetPesertaBimbinganMentor)                 // Lihat peserta bimbingan mentor
-		admin.POST("/akun/:id/foto", controllers.UploadFotoUserManajemen)                       // Unggah foto akun manajemen
-		admin.GET("/akun/:id/cek-hapus", controllers.CekUserBisaDihapus)                        // Validasi relasi sebelum hapus
-		admin.DELETE("/akun/:id", controllers.DeleteUserManajemen)                              // Hapus akun manajemen
+		// Kelola Akun Manajemen (Admin, Mentor, Peserta)
+		admin.GET("/akun", controllers.GetAllUserManajemen)
+		admin.POST("/akun", controllers.RegisterManajemen)
+		admin.PUT("/akun/:id", controllers.UpdateUserManajemen)
+		admin.PUT("/akun/:id/status", controllers.UpdateStatusUserManajemen)
+		admin.PUT("/akun/:id/bidang", controllers.AssignBidangMentor)
+		admin.GET("/mentor/:id/peserta", controllers.GetPesertaBimbinganMentor)
+		admin.POST("/akun/:id/foto", controllers.UploadFotoUserManajemen)
+		admin.GET("/akun/:id/cek-hapus", controllers.CekUserBisaDihapus)
+		admin.DELETE("/akun/:id", controllers.DeleteUserManajemen)
 
 		// Master Data Bidang Magang
-		admin.GET("/bidang", controllers.GetAllBidang)                                          // Daftar seluruh master bidang
-		admin.POST("/bidang", controllers.CreateBidang)                                         // Tambah bidang baru
-		admin.PUT("/bidang/:id", controllers.UpdateBidang)                                      // Edit nama / kuota bidang
-		admin.PATCH("/bidang/:id/toggle-status", controllers.ToggleStatusBidang)                // Aktif/nonaktifkan pendaftaran bidang
-		admin.GET("/bidang/:id/cek-hapus", controllers.CekBidangBisaDihapus)                    // Cek apakah bidang sedang dipakai
-		admin.DELETE("/bidang/:id", controllers.DeleteBidang)                                   // Hapus bidang magang
+		admin.GET("/bidang", controllers.GetAllBidang)
+		admin.POST("/bidang", controllers.CreateBidang)
+		admin.PUT("/bidang/:id", controllers.UpdateBidang)
+		admin.PATCH("/bidang/:id/toggle-status", controllers.ToggleStatusBidang)
+		admin.GET("/bidang/:id/cek-hapus", controllers.CekBidangBisaDihapus)
+		admin.DELETE("/bidang/:id", controllers.DeleteBidang)
 
 		// Pengaturan Jam Kerja & Hari Libur Kalender
-		admin.GET("/jam-kerja", controllers.GetAllJamKerja)                                     // Daftar jam masuk & pulang kantor
-		admin.PUT("/jam-kerja/:id", controllers.UpdateJamKerja)                                 // Perbarui jam kerja
-		admin.GET("/hari-libur", controllers.GetAllHariLibur)                                   // Daftar hari libur manual & nasional
-		admin.POST("/hari-libur", controllers.CreateHariLibur)                                  // Tambah hari libur manual
-		admin.PUT("/hari-libur/:id", controllers.UpdateHariLibur)                               // Edit hari libur
-		admin.DELETE("/hari-libur/:id", controllers.DeleteHariLibur)                            // Hapus hari libur
-		admin.POST("/hari-libur/sync-nasional", controllers.SyncHariLiburNasional)              // Sinkronisasi libur nasional dari API
+		admin.GET("/jam-kerja", controllers.GetAllJamKerja)
+		admin.PUT("/jam-kerja/:id", controllers.UpdateJamKerja)
+		admin.GET("/hari-libur", controllers.GetAllHariLibur)
+		admin.POST("/hari-libur", controllers.CreateHariLibur)
+		admin.PUT("/hari-libur/:id", controllers.UpdateHariLibur)
+		admin.DELETE("/hari-libur/:id", controllers.DeleteHariLibur)
+		admin.POST("/hari-libur/sync-nasional", controllers.SyncHariLiburNasional)
 
 		// Monitoring & Rekapitulasi Presensi Peserta
-		admin.GET("/presensi", controllers.GetAllPresensi)                                      // Data presensi seluruh peserta
-		admin.GET("/presensi/statistik", controllers.GetStatistikPresensi)                      // Statistik kehadiran global
-		admin.GET("/presensi/opsi-filter", controllers.GetOpsiFilterPresensi)                   // Opsi filter bidang/jenjang/status
-		admin.GET("/presensi/rekap", controllers.GetRekapPresensi)                              // Rekap total hadir, izin, sakit, alpa
-		admin.GET("/presensi/rekap/matriks", controllers.GetMatriksPresensi)                    // Rekap matriks tanggal vs peserta
-		admin.GET("/presensi/rekap/:peserta_id", controllers.GetRekapPeserta)                   // Detail rekap per individu
-		admin.GET("/presensi/:id", controllers.GetPresensi)                                     // Detail satu catatan presensi
+		admin.GET("/presensi", controllers.GetAllPresensi)
+		admin.GET("/presensi/statistik", controllers.GetStatistikPresensi)
+		admin.GET("/presensi/opsi-filter", controllers.GetOpsiFilterPresensi)
+		admin.GET("/presensi/rekap", controllers.GetRekapPresensi)
+		admin.GET("/presensi/rekap/matriks", controllers.GetMatriksPresensi)
+		admin.GET("/presensi/rekap/:peserta_id", controllers.GetRekapPeserta)
+		admin.GET("/presensi/:id", controllers.GetPresensi)
 
 		// Pengaturan Standar Bobot & Rekap Penilaian
-		admin.GET("/pengaturan-penilaian", controllers.GetPengaturanPenilaian)                  // Bobot aspek teknis & non-teknis
-		admin.PUT("/pengaturan-penilaian", controllers.UpdatePengaturanPenilaian)               // Perbarui bobot penilaian
-		admin.GET("/penilaian", controllers.GetAllRekapPenilaianAdmin)                          // Rekap seluruh nilai peserta magang
-		admin.GET("/penilaian/:peserta_id", controllers.GetDetailPenilaianPeserta)              // Detail nilai satu peserta
+		admin.GET("/pengaturan-penilaian", controllers.GetPengaturanPenilaian)
+		admin.PUT("/pengaturan-penilaian", controllers.UpdatePengaturanPenilaian)
+		admin.GET("/penilaian", controllers.GetAllRekapPenilaianAdmin)
+		admin.GET("/penilaian/:peserta_id", controllers.GetDetailPenilaianPeserta)
 
 		// Desain & Manajemen Template Rapor Transkrip
-		admin.GET("/template-rapor", controllers.GetAllTemplateRapor)                           // Daftar template rapor nilai
-		admin.GET("/template-rapor/aktif", controllers.GetTemplateRaporAktif)                   // Template rapor yang sedang aktif
-		admin.GET("/template-rapor/:id", controllers.GetTemplateRapor)                          // Detail konfigurasi template rapor
-		admin.POST("/template-rapor", controllers.CreateTemplateRapor)                          // Tambah template rapor baru
-		admin.PUT("/template-rapor/:id", controllers.UpdateTemplateRapor)                       // Edit template rapor
-		admin.DELETE("/template-rapor/:id", controllers.DeleteTemplateRapor)                    // Hapus template rapor
-		admin.PUT("/template-rapor/:id/default", controllers.SetDefaultTemplateRapor)           // Tetapkan sebagai template utama
-		admin.POST("/template-rapor/:id/duplikat", controllers.DuplikatTemplateRapor)          	// Gandakan template rapor
-		admin.POST("/template-rapor/:id/upload/:jenis", controllers.UploadFileTemplateRapor)    // Unggah background/kop rapor
-		admin.DELETE("/template-rapor/:id/upload/:jenis", controllers.DeleteFileTemplateRapor) 	// Hapus background/kop rapor
+		admin.GET("/template-rapor", controllers.GetAllTemplateRapor)
+		admin.GET("/template-rapor/aktif", controllers.GetTemplateRaporAktif)
+		admin.GET("/template-rapor/:id", controllers.GetTemplateRapor)
+		admin.POST("/template-rapor", controllers.CreateTemplateRapor)
+		admin.PUT("/template-rapor/:id", controllers.UpdateTemplateRapor)
+		admin.DELETE("/template-rapor/:id", controllers.DeleteTemplateRapor)
+		admin.PUT("/template-rapor/:id/default", controllers.SetDefaultTemplateRapor)
+		admin.POST("/template-rapor/:id/duplikat", controllers.DuplikatTemplateRapor)
+		admin.POST("/template-rapor/:id/upload/:jenis", controllers.UploadFileTemplateRapor)
+		admin.DELETE("/template-rapor/:id/upload/:jenis", controllers.DeleteFileTemplateRapor)
 
 		// Seleksi & Verifikasi Berkas Pendaftaran Magang
-		admin.GET("/pendaftaran", controllers.GetAllPendaftaranMagang)                          // Daftar seluruh berkas pendaftar
-		admin.GET("/pendaftaran/:id", controllers.GetDetailPendaftaranMagang)                   // Detail berkas & lampiran pendaftar
-		admin.PUT("/pendaftaran/:id/status", controllers.UpdateStatusPendaftaranMagang)         // Terima / Tolak / Minta Revisi berkas
+		admin.GET("/pendaftaran", controllers.GetAllPendaftaranMagang)
+		admin.GET("/pendaftaran/:id", controllers.GetDetailPendaftaranMagang)
+		admin.PUT("/pendaftaran/:id/status", controllers.UpdateStatusPendaftaranMagang)
 
-		// Penerbitan Akun Login Peserta Magang (Setelah Diterima)
-		admin.POST("/pendaftaran/:id/buat-akun-peserta", controllers.CreateAkunPeserta)         // Generate akun peserta magang
-		admin.GET("/akun-peserta", controllers.GetAllAkunPeserta)                               // Daftar seluruh akun peserta
-		admin.GET("/akun-peserta/:id", controllers.GetDetailAkunPeserta)                        // Detail data akun peserta
-		admin.PUT("/akun-peserta/:id/mentor", controllers.AssignMentorPeserta)                  // Tetapkan / ganti mentor pembimbing
+		// Pengelolaan Akun Peserta Magang (Setelah Diterima)
+		admin.POST("/pendaftaran/:id/buat-akun-peserta", controllers.CreateAkunPeserta)
+		admin.GET("/akun-peserta", controllers.GetAllAkunPeserta)
+		admin.GET("/akun-peserta/:id", controllers.GetDetailAkunPeserta)
+		admin.PUT("/akun-peserta/:id/mentor", controllers.AssignMentorPeserta)
 
 		// Pembuatan & Pengiriman Surat Penerimaan
-		admin.GET("/surat-penerimaan", controllers.GetAllSuratPenerimaan)                       // Riwayat surat penerimaan magang
-		admin.GET("/surat-penerimaan/:id", controllers.GetSuratPenerimaan)                      // Detail data surat penerimaan
-		admin.GET("/surat-penerimaan/:id/unduh", controllers.DownloadSuratPenerimaan)           // Download PDF resmi surat
-		admin.POST("/surat-penerimaan", controllers.CreateSuratPenerimaan)                      // Terbitkan surat penerimaan baru
-		admin.POST("/surat-penerimaan/:id/kirim-email", controllers.KirimUlangEmailSuratPenerimaan) // Kirim ulang email surat
-		admin.POST("/surat-penerimaan/pratinjau", controllers.PratinjauSuratPenerimaan)         // Pratinjau draf PDF sebelum cetak
-		admin.PUT("/surat-penerimaan/:id", controllers.UpdateSuratPenerimaan)                   // Perbarui isi surat penerimaan
-		admin.DELETE("/surat-penerimaan/:id", controllers.DeleteSuratPenerimaan)                // Batalkan / hapus surat penerimaan
+		admin.GET("/surat-penerimaan", controllers.GetAllSuratPenerimaan)
+		admin.GET("/surat-penerimaan/:id", controllers.GetSuratPenerimaan)
+		admin.GET("/surat-penerimaan/:id/unduh", controllers.DownloadSuratPenerimaan)
+		admin.POST("/surat-penerimaan", controllers.CreateSuratPenerimaan)
+		admin.POST("/surat-penerimaan/upload-tte", controllers.UploadSuratPenerimaanTTE)
+		admin.POST("/surat-penerimaan/srikandi", controllers.UploadSuratPenerimaanTTE)
+		admin.POST("/surat-penerimaan/:id/kirim-email", controllers.KirimUlangEmailSuratPenerimaan)
+		admin.POST("/surat-penerimaan/pratinjau", controllers.PratinjauSuratPenerimaan)
+		admin.PUT("/surat-penerimaan/:id", controllers.UpdateSuratPenerimaan)
+		admin.DELETE("/surat-penerimaan/:id", controllers.DeleteSuratPenerimaan)
 
 		// Pengaturan & Desain Tata Letak Surat Penerimaan
-		admin.GET("/pengaturan-surat", controllers.GetPengaturanSuratPenerimaan)                // Pengaturan kop, nomor, penandatangan
-		admin.PUT("/pengaturan-surat", controllers.UpdatePengaturanSuratPenerimaan)             // Perbarui pengaturan surat
-		admin.POST("/pengaturan-surat/upload/:jenis", controllers.UploadFilePengaturanSurat)    // Unggah kop / ttd surat
-		admin.DELETE("/pengaturan-surat/upload/:jenis", controllers.DeleteFilePengaturanSurat)  // Hapus kop / ttd surat
-		admin.GET("/template-surat", controllers.GetAllTemplateSurat)                           // Daftar template surat
-		admin.GET("/template-surat/bawaan", controllers.GetTataLetakBawaanSurat)                // Tata letak default surat
-		admin.GET("/template-surat/:id", controllers.GetTemplateSurat)                          // Detail konfigurasi template surat
-		admin.POST("/template-surat", controllers.CreateTemplateSurat)                          // Buat template surat baru
-		admin.PUT("/template-surat/:id", controllers.UpdateTemplateSurat)                       // Edit template surat
-		admin.DELETE("/template-surat/:id", controllers.DeleteTemplateSurat)                    // Hapus template surat
-		admin.POST("/template-surat/:id/duplikat", controllers.DuplikatTemplateSurat)          // Duplikat template surat
-		admin.GET("/template-surat/:id/pratinjau", controllers.PratinjauTemplateSurat)         // Pratinjau template surat
-		admin.GET("/template-surat/:id/peta", controllers.PetaTemplateSurat)                    // Peta posisi koordinat elemen
-		admin.POST("/template-surat/:id/upload/:jenis", controllers.UploadFileTemplateSurat)    // Unggah aset template surat
-		admin.DELETE("/template-surat/:id/upload/:jenis", controllers.DeleteFileTemplateSurat)  // Hapus aset template surat
+		admin.GET("/pengaturan-surat", controllers.GetPengaturanSuratPenerimaan)
+		admin.PUT("/pengaturan-surat", controllers.UpdatePengaturanSuratPenerimaan)
+		admin.POST("/pengaturan-surat/upload/:jenis", controllers.UploadFilePengaturanSurat)
+		admin.DELETE("/pengaturan-surat/upload/:jenis", controllers.DeleteFilePengaturanSurat)
+		admin.GET("/template-surat", controllers.GetAllTemplateSurat)
+		admin.GET("/template-surat/bawaan", controllers.GetTataLetakBawaanSurat)
+		admin.GET("/template-surat/:id", controllers.GetTemplateSurat)
+		admin.POST("/template-surat", controllers.CreateTemplateSurat)
+		admin.PUT("/template-surat/:id", controllers.UpdateTemplateSurat)
+		admin.DELETE("/template-surat/:id", controllers.DeleteTemplateSurat)
+		admin.POST("/template-surat/:id/duplikat", controllers.DuplikatTemplateSurat)
+		admin.GET("/template-surat/:id/pratinjau", controllers.PratinjauTemplateSurat)
+		admin.GET("/template-surat/:id/peta", controllers.PetaTemplateSurat)
+		admin.POST("/template-surat/:id/upload/:jenis", controllers.UploadFileTemplateSurat)
+		admin.DELETE("/template-surat/:id/upload/:jenis", controllers.DeleteFileTemplateSurat)
 
 		// Kelola & Terbitkan E-Sertifikat Magang
-		admin.GET("/sertifikat", controllers.GetAllSertifikat)                                  // Daftar sertifikat yang diterbitkan
-		admin.POST("/sertifikat", controllers.CreateSertifikat)                                 // Terbitkan nomor & berkas sertifikat
-		admin.PUT("/sertifikat/:id", controllers.UpdateSertifikat)                              // Edit data sertifikat
-		admin.DELETE("/sertifikat/:id", controllers.DeleteSertifikat)                           // Batalkan / hapus sertifikat
-		admin.GET("/pengaturan-sertifikat", controllers.GetPengaturanSertifikat)                // Konfigurasi dasar sertifikat
-		admin.PUT("/pengaturan-sertifikat", controllers.UpdatePengaturanSertifikat)             // Edit konfigurasi dasar
-		admin.POST("/pengaturan-sertifikat/upload/:jenis", controllers.UploadFilePengaturanSertifikat) // Unggah aset sertifikat
-		admin.DELETE("/pengaturan-sertifikat/upload/:jenis", controllers.DeleteFilePengaturanSertifikat) // Hapus aset sertifikat
-		admin.GET("/template-sertifikat", controllers.GetAllTemplateSertifikat)                 // Daftar template sertifikat
-		admin.GET("/template-sertifikat/:id", controllers.GetTemplateSertifikat)                 // Detail template sertifikat
-		admin.POST("/template-sertifikat", controllers.CreateTemplateSertifikat)                 // Buat template baru
-		admin.PUT("/template-sertifikat/:id", controllers.UpdateTemplateSertifikat)              // Edit template sertifikat
-		admin.DELETE("/template-sertifikat/:id", controllers.DeleteTemplateSertifikat)           // Hapus template sertifikat
-		admin.POST("/template-sertifikat/:id/upload/:jenis", controllers.UploadFileTemplateSertifikat) // Unggah background sertifikat
-		admin.DELETE("/template-sertifikat/:id/upload/:jenis", controllers.DeleteFileTemplateSertifikat) // Hapus background sertifikat
+		admin.GET("/sertifikat", controllers.GetAllSertifikat)
+		admin.POST("/sertifikat", controllers.CreateSertifikat)
+		admin.PUT("/sertifikat/:id", controllers.UpdateSertifikat)
+		admin.DELETE("/sertifikat/:id", controllers.DeleteSertifikat)
+		admin.GET("/pengaturan-sertifikat", controllers.GetPengaturanSertifikat)
+		admin.PUT("/pengaturan-sertifikat", controllers.UpdatePengaturanSertifikat)
+		admin.POST("/pengaturan-sertifikat/upload/:jenis", controllers.UploadFilePengaturanSertifikat)
+		admin.DELETE("/pengaturan-sertifikat/upload/:jenis", controllers.DeleteFilePengaturanSertifikat)
+		admin.GET("/template-sertifikat", controllers.GetAllTemplateSertifikat)
+		admin.GET("/template-sertifikat/:id", controllers.GetTemplateSertifikat)
+		admin.POST("/template-sertifikat", controllers.CreateTemplateSertifikat)
+		admin.PUT("/template-sertifikat/:id", controllers.UpdateTemplateSertifikat)
+		admin.DELETE("/template-sertifikat/:id", controllers.DeleteTemplateSertifikat)
+		admin.POST("/template-sertifikat/:id/upload/:jenis", controllers.UploadFileTemplateSertifikat)
+		admin.DELETE("/template-sertifikat/:id/upload/:jenis", controllers.DeleteFileTemplateSertifikat)
 
 		// Kelola Tampilan & Konten Landing Page Publik
-		admin.GET("/pengaturan-landing", controllers.GetPengaturanLanding)                      // Identitas instansi & kontak publik
-		admin.PUT("/pengaturan-landing", controllers.UpdatePengaturanLanding)                   // Perbarui identitas landing
-		admin.POST("/pengaturan-landing/upload/:jenis", controllers.UploadFilePengaturanLanding) // Unggah logo / favicon
-		admin.DELETE("/pengaturan-landing/upload/:jenis", controllers.DeleteFilePengaturanLanding) // Hapus logo / favicon
-		admin.GET("/hero-slide", controllers.GetHeroSlides)                                     // Banner slide hero landing
-		admin.POST("/hero-slide", controllers.CreateHeroSlide)                                  // Tambah slide hero baru
-		admin.PUT("/hero-slide/:id", controllers.UpdateHeroSlide)                               // Edit slide hero
-		admin.DELETE("/hero-slide/:id", controllers.DeleteHeroSlide)                            // Hapus slide hero
-		admin.GET("/bidang-tampilan", controllers.GetTampilanBidang)                            // Pengaturan kartu bidang di landing
-		admin.PUT("/bidang-tampilan/:id", controllers.UpdateTampilanBidang)                     // Edit tampilan kartu bidang
-		admin.GET("/landing-konten/:jenis", controllers.GetKontenLanding)                       // Konten benefit, alur, syarat, dll
-		admin.POST("/landing-konten/:jenis", controllers.CreateKontenLanding)                   // Tambah item konten
-		admin.PUT("/landing-konten/:jenis/urutan", controllers.UrutkanKontenLanding)            // Urutkan item konten
-		admin.PUT("/landing-konten-item/:id", controllers.UpdateKontenLanding)                  // Edit satu item konten
-		admin.DELETE("/landing-konten-item/:id", controllers.DeleteKontenLanding)               // Hapus satu item konten
-		admin.GET("/landing-menu", controllers.GetMenuLanding)                                  // Menu navigasi header landing
-		admin.PUT("/landing-menu/urutan", controllers.UrutkanMenuLanding)                       // Urutkan navigasi menu
-		admin.PUT("/landing-menu/:id", controllers.UpdateMenuLanding)                           // Edit label navigasi menu
+		admin.GET("/pengaturan-landing", controllers.GetPengaturanLanding)
+		admin.PUT("/pengaturan-landing", controllers.UpdatePengaturanLanding)
+		admin.POST("/pengaturan-landing/upload/:jenis", controllers.UploadFilePengaturanLanding)
+		admin.DELETE("/pengaturan-landing/upload/:jenis", controllers.DeleteFilePengaturanLanding)
+		admin.GET("/hero-slide", controllers.GetHeroSlides)
+		admin.POST("/hero-slide", controllers.CreateHeroSlide)
+		admin.PUT("/hero-slide/:id", controllers.UpdateHeroSlide)
+		admin.DELETE("/hero-slide/:id", controllers.DeleteHeroSlide)
+		admin.GET("/bidang-tampilan", controllers.GetTampilanBidang)
+		admin.PUT("/bidang-tampilan/:id", controllers.UpdateTampilanBidang)
+		admin.GET("/landing-konten/:jenis", controllers.GetKontenLanding)
+		admin.POST("/landing-konten/:jenis", controllers.CreateKontenLanding)
+		admin.PUT("/landing-konten/:jenis/urutan", controllers.UrutkanKontenLanding)
+		admin.PUT("/landing-konten-item/:id", controllers.UpdateKontenLanding)
+		admin.DELETE("/landing-konten-item/:id", controllers.DeleteKontenLanding)
+		admin.GET("/landing-menu", controllers.GetMenuLanding)
+		admin.PUT("/landing-menu/urutan", controllers.UrutkanMenuLanding)
+		admin.PUT("/landing-menu/:id", controllers.UpdateMenuLanding)
 
 		// Customer Service Chat Support (Admin Helpdesk)
-		admin.GET("/chat/sessions", controllers.AdminGetChatSessions)                           // Daftar sesi chat masuk dari pendaftar
-		admin.GET("/chat/session/:id/messages", controllers.AdminGetSessionMessages)            // Muat seluruh percakapan sesi
-		admin.POST("/chat/session/:id/reply", controllers.AdminReplyChatSession)                // Balas percakapan chat
-		admin.PUT("/chat/session/:id/close", controllers.AdminCloseChatSession)                 // Tutup / selesaikan sesi chat
-		admin.POST("/chat/session/:id/lampiran", controllers.AdminKirimLampiran)                // Kirim dokumen / foto lampiran
-		admin.PUT("/chat/session/:id/sematkan", controllers.AdminSematkanSesi)                  // Pin / sematkan sesi prioritas
-		admin.PUT("/chat/session/:id/tandai-belum-dibaca", controllers.AdminTandaiBelumDibaca)  // Tandai sesi belum terbaca
-		admin.DELETE("/chat/pesan/:id", controllers.AdminHapusPesan)                            // Hapus pesan tertentu
+		admin.GET("/chat/sessions", controllers.AdminGetChatSessions)
+		admin.GET("/chat/session/:id/messages", controllers.AdminGetSessionMessages)
+		admin.POST("/chat/session/:id/reply", controllers.AdminReplyChatSession)
+		admin.PUT("/chat/session/:id/close", controllers.AdminCloseChatSession)
+		admin.POST("/chat/session/:id/lampiran", controllers.AdminKirimLampiran)
+		admin.PUT("/chat/session/:id/sematkan", controllers.AdminSematkanSesi)
+		admin.PUT("/chat/session/:id/tandai-belum-dibaca", controllers.AdminTandaiBelumDibaca)
+		admin.DELETE("/chat/pesan/:id", controllers.AdminHapusPesan)
 
 		// Manajemen Basis Pengetahuan FAQ
-		admin.GET("/faq", controllers.AdminGetFAQ)                                              // Daftar seluruh data FAQ
-		admin.POST("/faq", controllers.AdminCreateFAQ)                                          // Tambah butir FAQ baru
-		admin.GET("/faq/pratinjau", controllers.AdminPratinjauQuickAction)                      // Pratinjau tampilan quick action
-		admin.GET("/faq/analitik", controllers.AdminAnalitikFaq)                                // Analitik pertanyaan paling dicari
-		admin.GET("/faq/ekspor", controllers.AdminEksporFaqCSV)                                 // Ekspor daftar FAQ ke format CSV
-		admin.GET("/faq/contoh-impor", controllers.AdminContohImporCSV)                         // Unduh berkas format contoh CSV
-		admin.POST("/faq/massal", controllers.AdminAksiMassalFAQ)                               // Aksi hapus / aktifkan massal
-		admin.POST("/faq/impor", controllers.AdminImporFaqCSV)                                  // Impor data FAQ dari CSV
-		admin.PUT("/faq/urutan", controllers.AdminReorderFAQ)                                   // Urutkan posisi tampilan FAQ
-		admin.PUT("/faq/:id", controllers.AdminUpdateFAQ)                                       // Edit isi pertanyaan & jawaban
-		admin.DELETE("/faq/:id", controllers.AdminDeleteFAQ)                                    // Hapus FAQ
+		admin.GET("/faq", controllers.AdminGetFAQ)
+		admin.POST("/faq", controllers.AdminCreateFAQ)
+		admin.GET("/faq/pratinjau", controllers.AdminPratinjauQuickAction)
+		admin.GET("/faq/analitik", controllers.AdminAnalitikFaq)
+		admin.GET("/faq/ekspor", controllers.AdminEksporFaqCSV)
+		admin.GET("/faq/contoh-impor", controllers.AdminContohImporCSV)
+		admin.POST("/faq/massal", controllers.AdminAksiMassalFAQ)
+		admin.POST("/faq/impor", controllers.AdminImporFaqCSV)
+		admin.PUT("/faq/urutan", controllers.AdminReorderFAQ)
+		admin.PUT("/faq/:id", controllers.AdminUpdateFAQ)
+		admin.DELETE("/faq/:id", controllers.AdminDeleteFAQ)
 
 		// Pengelolaan Pertanyaan Masuk Pengunjung (Inbox Bahan FAQ Baru)
-		admin.GET("/pertanyaan-faq", controllers.AdminGetPertanyaanFaq)                         // Daftar pertanyaan belum terjawab
-		admin.PUT("/pertanyaan-faq/:id", controllers.AdminUpdatePertanyaanFaq)                  // Perbarui status pertanyaan
-		admin.POST("/pertanyaan-faq/:id/balas", controllers.AdminBalasPertanyaanFaq)           // Balas pertanyaan via email
-		admin.DELETE("/pertanyaan-faq/:id", controllers.AdminDeletePertanyaanFaq)               // Hapus pertanyaan pengunjung
+		admin.GET("/pertanyaan-faq", controllers.AdminGetPertanyaanFaq)
+		admin.PUT("/pertanyaan-faq/:id", controllers.AdminUpdatePertanyaanFaq)
+		admin.POST("/pertanyaan-faq/:id/balas", controllers.AdminBalasPertanyaanFaq)
+		admin.DELETE("/pertanyaan-faq/:id", controllers.AdminDeletePertanyaanFaq)
 	}
 }

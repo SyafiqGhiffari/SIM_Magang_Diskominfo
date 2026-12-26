@@ -1,6 +1,11 @@
 package models
 
-import "time"
+import (
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+)
 
 // SuratPenerimaan = 1 surat untuk 1 pendaftar yang diterima magang.
 // Nomor surat diinput manual oleh admin (kewenangan internal instansi).
@@ -25,8 +30,8 @@ type SuratPenerimaan struct {
 	KotaTujuan      string `gorm:"type:varchar(100);not null" json:"kota_tujuan"`
 
 	// ── Rujukan surat pengantar dari institusi (input admin) ──
-	NomorSuratPengantar   string `gorm:"type:varchar(150)" json:"nomor_surat_pengantar"`
-	TanggalSuratPengantar string `gorm:"type:date" json:"tanggal_surat_pengantar"`
+	NomorSuratPengantar   string  `gorm:"type:varchar(150)" json:"nomor_surat_pengantar"`
+	TanggalSuratPengantar *string `gorm:"type:date" json:"tanggal_surat_pengantar"`
 
 	// ── Snapshot data peserta ──
 	SnapshotNama       string `gorm:"type:varchar(150)" json:"snapshot_nama"`
@@ -50,8 +55,9 @@ type SuratPenerimaan struct {
 	TemplateSuratID *uint          `json:"template_surat_id"`
 	TemplateSurat   *TemplateSurat `gorm:"foreignKey:TemplateSuratID" json:"template_surat,omitempty"`
 
-	FileSurat  string `gorm:"type:varchar(255)" json:"file_surat"`
-	DibuatOleh uint   `json:"dibuat_oleh"`
+	FileSurat        string `gorm:"type:varchar(255)" json:"file_surat"`
+	MetodePenerbitan string `gorm:"type:varchar(30);default:'sistem'" json:"metode_penerbitan"`
+	DibuatOleh       uint   `json:"dibuat_oleh"`
 
 	// ── Jejak pengiriman email ke peserta ──
 	// EmailTujuan disimpan sebagai snapshot: alamat yang dipakai saat surat
@@ -65,4 +71,22 @@ type SuratPenerimaan struct {
 
 func (SuratPenerimaan) TableName() string {
 	return "surat_penerimaans"
+}
+
+// BeforeSave menormalisasi field tanggal agar tidak terjadi error MySQL
+// 'Incorrect date value: "" for column' saat string tanggal kosong atau berformat ISO timestamp.
+func (s *SuratPenerimaan) BeforeSave(tx *gorm.DB) error {
+	if s.TanggalSuratPengantar != nil && strings.TrimSpace(*s.TanggalSuratPengantar) == "" {
+		s.TanggalSuratPengantar = nil
+	}
+	if len(s.SnapshotMulai) > 10 {
+		s.SnapshotMulai = s.SnapshotMulai[:10]
+	}
+	if len(s.SnapshotSelesai) > 10 {
+		s.SnapshotSelesai = s.SnapshotSelesai[:10]
+	}
+	if len(s.TanggalTerbit) > 10 {
+		s.TanggalTerbit = s.TanggalTerbit[:10]
+	}
+	return nil
 }

@@ -30,6 +30,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Struktur satu entri status verifikasi per-dokumen (dipakai untuk parse/serialize JSON DetailVerifikasi)
@@ -58,7 +60,7 @@ func getUserIDFromContext(c *gin.Context) (uint, bool) {
 }
 
 // Fungsi untuk validasi file saja, belum menyimpan file ke folder uploads
-const maxFileSize = 10 * 1024 * 1024 // 10MB
+const maxFileSize = 2 * 1024 * 1024 // 2 MB
 
 var digitOnlyRegex = regexp.MustCompile(`^[0-9]+$`)
 
@@ -82,7 +84,7 @@ func validateUploadedFile(c *gin.Context, fieldName string, required bool, allow
 	}
 
 	if file.Size > maxFileSize {
-		return nil, errors.New("ukuran file " + fieldName + " maksimal 10MB")
+		return nil, errors.New("ukuran file " + fieldName + " maksimal 2 MB")
 	}
 
 	ext := strings.ToLower(filepath.Ext(file.Filename))
@@ -184,7 +186,7 @@ func CreatePendaftaranMagang(c *gin.Context) {
 	}
 
 	var existingPendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("user_pendaftaran_id = ?", userID).First(&existingPendaftaran).Error; err == nil {
+	if err := config.DB.Where("user_id = ? AND status_pendaftaran != 'draft'", userID).First(&existingPendaftaran).Error; err == nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Anda sudah pernah mengirim pendaftaran magang")
 		return
 	}
@@ -219,8 +221,20 @@ func CreatePendaftaranMagang(c *gin.Context) {
 		return
 	}
 
+	validTglLahir, errLahir := utils.ValidateTanggalLahir(tanggalLahir)
+	if errLahir != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, errLahir.Error())
+		return
+	}
+	tanggalLahir = validTglLahir
+
 	if !digitOnlyRegex.MatchString(nomorHP) {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Nomor HP harus berupa angka")
+		return
+	}
+
+	if msg := CekEmailTerpakai(config.DB, email, 0, userID); msg != "" {
+		utils.ErrorResponse(c, http.StatusBadRequest, msg)
 		return
 	}
 
@@ -263,6 +277,32 @@ func CreatePendaftaranMagang(c *gin.Context) {
 	if posisiBidang == "" || tanggalMulai == "" || tanggalSelesai == "" {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Data magang belum lengkap")
 		return
+	}
+
+	validMulai, validSelesai, errPeriode := utils.ValidatePeriodeMagang(tanggalMulai, tanggalSelesai, true)
+	if errPeriode != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, errPeriode.Error())
+		return
+	}
+	tanggalMulai = validMulai
+	tanggalSelesai = validSelesai
+
+	// Validasi bidang dan kuota penerimaan
+	var bidangTarget models.BidangMagang
+	if err := config.DB.Where("nama = ?", posisiBidang).First(&bidangTarget).Error; err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Bidang magang yang dipilih tidak ditemukan")
+		return
+	}
+	if !bidangTarget.IsActive {
+		utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Pendaftaran untuk bidang '%s' saat ini sedang ditutup", bidangTarget.Nama))
+		return
+	}
+	if bidangTarget.Kuota > 0 {
+		terpesan := utils.HitungKursiBidangTerpesan(config.DB, bidangTarget.Nama, 0, 0)
+		if terpesan >= int64(bidangTarget.Kuota) {
+			utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Mohon maaf, kuota bidang '%s' saat ini sudah penuh/terpesan (%d/%d kursi). Silakan pilih bidang penempatan lain.", bidangTarget.Nama, terpesan, bidangTarget.Kuota))
+			return
+		}
 	}
 
 	// Dokumen: Surat Pengantar & Pas Foto wajib untuk kedua kategori.
@@ -349,13 +389,16 @@ func CreatePendaftaranMagang(c *gin.Context) {
 		return
 	}
 
+	uidCopy := userID
 	pendaftaran := models.PendaftaranMagang{
-		UserPendaftaranID: userID,
+		UserID:            &uidCopy,
+		PeranKelompok:     "individu",
+		UrutanAnggota:     1,
 		KategoriPendaftar: kategoriPendaftar,
 
 		NamaLengkap:   namaLengkap,
 		NpmNim:        npmNim,
-		Email:         email,
+		Email:         strings.TrimSpace(strings.ToLower(email)),
 		NomorHP:       nomorHP,
 		AlamatLengkap: alamatLengkap,
 		TempatLahir:   tempatLahir,
@@ -386,11 +429,52 @@ func CreatePendaftaranMagang(c *gin.Context) {
 		StatusPendaftaran: "menunggu",
 	}
 
-	if err := config.DB.Create(&pendaftaran).Error; err != nil {
+	var txHttpStatus int
+	var txHttpErr string
+	errCreateTx := config.DB.Transaction(func(tx *gorm.DB) error {
+		var bidangLock models.BidangMagang
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("nama = ?", posisiBidang).
+			First(&bidangLock).Error; err != nil {
+			txHttpStatus = http.StatusBadRequest
+			txHttpErr = "Bidang magang yang dipilih tidak ditemukan"
+			return err
+		}
+		if !bidangLock.IsActive {
+			txHttpStatus = http.StatusBadRequest
+			txHttpErr = fmt.Sprintf("Pendaftaran untuk bidang '%s' saat ini sedang ditutup", bidangLock.Nama)
+			return fmt.Errorf("%s", txHttpErr)
+		}
+		if bidangLock.Kuota > 0 {
+			terpesan := utils.HitungKursiBidangTerpesan(tx, bidangLock.Nama, 0, 0)
+			if terpesan >= int64(bidangLock.Kuota) {
+				txHttpStatus = http.StatusConflict
+				txHttpErr = fmt.Sprintf("Mohon maaf, kuota bidang '%s' baru saja penuh (%d/%d terpakai). Silakan pilih bidang penempatan lain.", bidangLock.Nama, terpesan, bidangLock.Kuota)
+				return fmt.Errorf("%s", txHttpErr)
+			}
+		}
+
+		if err := tx.Create(&pendaftaran).Error; err != nil {
+			txHttpStatus = http.StatusInternalServerError
+			txHttpErr = "Gagal menyimpan pendaftaran magang"
+			return err
+		}
+		return nil
+	})
+	if errCreateTx != nil {
 		cleanupUploadedFiles(fileCV, fileSuratPengantar, fileTranskrip, filePortofolio, filePasFoto, fileProposalMagang)
-		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyimpan pendaftaran magang")
+		if txHttpStatus == 0 {
+			txHttpStatus = http.StatusInternalServerError
+		}
+		if txHttpErr == "" {
+			txHttpErr = "Gagal menyimpan pendaftaran magang"
+		}
+		utils.ErrorResponse(c, txHttpStatus, txHttpErr)
 		return
 	}
+
+	// Bersihkan draf kelompok bila pendaftar sebelumnya sempat memulai mode kelompok
+	HapusSemuaDrafKelompokUser(config.DB, userID)
 
 	go func() {
 		err := services.SendEmail(
@@ -452,7 +536,15 @@ func GetStatusPendaftaranSaya(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Preload("SuratPenerimaan").Where("user_pendaftaran_id = ?", userID).First(&pendaftaran).Error; err != nil {
+	if err := config.DB.
+		Preload("SuratPenerimaan").
+		Preload("Kelompok").
+		Preload("Kelompok.Anggota", func(tx *gorm.DB) *gorm.DB {
+			return tx.Order("urutan_anggota asc")
+		}).
+		Where("user_id = ? AND status_pendaftaran != 'draft'", userID).
+		Order("id desc").
+		First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran belum ditemukan")
 		return
 	}
@@ -466,7 +558,12 @@ func GetStatusPendaftaranSaya(c *gin.Context) {
 func GetAllPendaftaranMagang(c *gin.Context) {
 	var pendaftarans []models.PendaftaranMagang
 
-	if err := config.DB.Preload("UserPendaftaran").Order("created_at desc").Find(&pendaftarans).Error; err != nil {
+	if err := config.DB.
+		Preload("User").
+		Preload("Kelompok").
+		Where("status_pendaftaran != 'draft'").
+		Order("created_at desc, urutan_anggota asc, id asc").
+		Find(&pendaftarans).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal mengambil data pendaftaran")
 		return
 	}
@@ -481,8 +578,198 @@ type UpdateStatusPendaftaranInput struct {
 	DetailVerifikasi  string `json:"detail_verifikasi"`
 	PosisiBidang      string `json:"posisi_bidang"`
 	TanggalMulai      string `json:"tanggal_mulai"`
+	TanggalSelesai    string `json:"tanggal_selesai"`
 	Silent            bool   `json:"silent"` // true = hanya simpan progres, jangan kirim email/notifikasi
 }
+// syncCollectiveChecklistForGroup menyinkronkan status review berkas kolektif
+// (surat pengantar & proposal magang) ke seluruh anggota tim lainnya pada kelompok yang sama.
+func syncCollectiveChecklistForGroup(tx *gorm.DB, kelompokID uint, sourceID uint, rawDetail string) {
+	if strings.TrimSpace(rawDetail) == "" {
+		return
+	}
+	parsedSrc := map[string]verifikasiEntry{}
+	if err := json.Unmarshal([]byte(rawDetail), &parsedSrc); err != nil {
+		return
+	}
+	sharedKeys := []string{"file_surat_pengantar", "file_proposal_magang"}
+	hasShared := false
+	for _, k := range sharedKeys {
+		if _, ok := parsedSrc[k]; ok {
+			hasShared = true
+			break
+		}
+	}
+	if !hasShared {
+		return
+	}
+
+	var siblings []models.PendaftaranMagang
+	if err := tx.Where("kelompok_id = ? AND id != ?", kelompokID, sourceID).Find(&siblings).Error; err != nil {
+		return
+	}
+	for _, sib := range siblings {
+		sibMap := map[string]verifikasiEntry{}
+		if strings.TrimSpace(sib.DetailVerifikasi) != "" {
+			_ = json.Unmarshal([]byte(sib.DetailVerifikasi), &sibMap)
+		}
+		for _, k := range sharedKeys {
+			if entry, ok := parsedSrc[k]; ok {
+				sibMap[k] = entry
+			}
+		}
+		if b, err := json.Marshal(sibMap); err == nil {
+			_ = tx.Model(&models.PendaftaranMagang{}).Where("id = ?", sib.ID).Update("detail_verifikasi", string(b)).Error
+		}
+	}
+}
+
+// validateBidangDanJadwalPenerimaan memvalidasi ketersediaan kuota bidang dengan row-level lock
+// (FOR UPDATE) serta menentukan tanggal mulai & selesai magang final yang sah.
+func validateBidangDanJadwalPenerimaan(
+	tx *gorm.DB,
+	statusSebelumnya string,
+	bidangSaatIni string,
+	mulaiSaatIni string,
+	selesaiSaatIni string,
+	inputBidang string,
+	inputMulai string,
+	inputSelesai string,
+	kursiDibutuhkan int64,
+	excludeKelompokID uint,
+	excludePendaftaranID uint,
+) (targetBidang, validMulai, validSelesai string, httpStatus int, err error) {
+	targetBidang = bidangSaatIni
+	if strings.TrimSpace(inputBidang) != "" {
+		targetBidang = strings.TrimSpace(inputBidang)
+	}
+
+	var bidangTarget models.BidangMagang
+	if errBid := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("nama = ?", targetBidang).First(&bidangTarget).Error; errBid == nil {
+		if !bidangTarget.IsActive {
+			return "", "", "", http.StatusBadRequest, fmt.Errorf("Bidang '%s' sedang dinonaktifkan dan tidak dapat menerima peserta baru", bidangTarget.Nama)
+		}
+		if bidangTarget.Kuota > 0 {
+			terpesanLain := utils.HitungKursiBidangTerpesan(tx, targetBidang, excludeKelompokID, excludePendaftaranID)
+			if terpesanLain+kursiDibutuhkan > int64(bidangTarget.Kuota) {
+				sisa := int64(bidangTarget.Kuota) - terpesanLain
+				if sisa < 0 {
+					sisa = 0
+				}
+				if kursiDibutuhkan > 1 {
+					return "", "", "", http.StatusConflict, fmt.Errorf(
+						"Kuota bidang '%s' tersisa %d kursi (%d/%d terpakai/terpesan), tidak mencukupi untuk tim berisi %d peserta.",
+						bidangTarget.Nama, sisa, terpesanLain, bidangTarget.Kuota, kursiDibutuhkan,
+					)
+				}
+				return "", "", "", http.StatusBadRequest, fmt.Errorf(
+					"Kuota penerimaan untuk bidang '%s' sudah penuh (%d/%d peserta/antrean). Anda dapat menambah kuota bidang di menu Kelola Bidang jika ingin menerima peserta ini.",
+					bidangTarget.Nama, terpesanLain, bidangTarget.Kuota,
+				)
+			}
+		}
+	}
+
+	validMulai = mulaiSaatIni
+	validSelesai = selesaiSaatIni
+	if statusSebelumnya != "diterima" || strings.TrimSpace(inputMulai) != "" || strings.TrimSpace(inputSelesai) != "" {
+		targetMulai := mulaiSaatIni
+		if strings.TrimSpace(inputMulai) != "" {
+			targetMulai = inputMulai
+		}
+		targetSelesai := selesaiSaatIni
+		if strings.TrimSpace(inputSelesai) != "" {
+			targetSelesai = inputSelesai
+		}
+
+		minMulai := ""
+		if statusSebelumnya != "diterima" || (strings.TrimSpace(inputMulai) != "" && targetMulai != mulaiSaatIni) {
+			if kal, errKal := utils.MuatKalenderKerja(tx); errKal == nil {
+				minMulai = kal.HariKerjaBerikutnya(utils.TanggalHariIni())
+			} else {
+				minMulai = utils.SekarangWIB().AddDate(0, 0, 1).Format("2006-01-02")
+			}
+		}
+
+		var errPeriode error
+		validMulai, validSelesai, errPeriode = utils.ValidatePeriodePenerimaan(targetMulai, targetSelesai, minMulai)
+		if errPeriode != nil {
+			return "", "", "", http.StatusBadRequest, errPeriode
+		}
+	}
+	return targetBidang, validMulai, validSelesai, 0, nil
+}
+
+// aktifkanAtauBuatAkunPesertaTx mengaktifkan akun pendaftar yang sudah ada atau membuat akun User baru
+// (untuk anggota tim yang belum memiliki akun) dengan kata sandi acak kuat.
+func aktifkanAtauBuatAkunPesertaTx(tx *gorm.DB, m *models.PendaftaranMagang) (createdNew bool, plainPass string, err error) {
+	institusi := strings.TrimSpace(m.AsalKampus)
+	if m.KategoriPendaftar == "siswa" {
+		institusi = strings.TrimSpace(m.AsalSekolah)
+	}
+
+	if uid := m.GetUserID(); uid > 0 {
+		updatesUser := map[string]interface{}{
+			"role":          "peserta",
+			"status_akun":   "aktif",
+			"status_magang": "aktif",
+		}
+		if m.NamaLengkap != "" {
+			updatesUser["nama"] = m.NamaLengkap
+		}
+		if m.NomorHP != "" {
+			updatesUser["no_hp"] = m.NomorHP
+		}
+		if m.FilePasFoto != "" {
+			updatesUser["foto_profil"] = m.FilePasFoto
+		}
+		if institusi != "" {
+			updatesUser["institusi"] = institusi
+		}
+		if err := tx.Model(&models.User{}).Where("id = ?", uid).Updates(updatesUser).Error; err != nil {
+			return false, "", err
+		}
+		m.User.Role = "peserta"
+		m.User.StatusAkun = "aktif"
+		m.User.StatusMagang = "aktif"
+		return false, "", nil
+	}
+
+	emailLower := strings.TrimSpace(strings.ToLower(m.Email))
+	var existing models.User
+	if errFind := tx.Where("LOWER(email) = ?", emailLower).First(&existing).Error; errFind == nil {
+		return false, "", fmt.Errorf("Email anggota '%s' sudah terdaftar pada akun lain di sistem", m.Email)
+	}
+
+	plainPass, errPass := utils.GenerateStrongRandomPassword(12)
+	if errPass != nil {
+		return false, "", fmt.Errorf("Gagal membuat kata sandi acak untuk %s", m.Email)
+	}
+	hashed, errHash := bcrypt.GenerateFromPassword([]byte(plainPass), bcrypt.DefaultCost)
+	if errHash != nil {
+		return false, "", fmt.Errorf("Gagal mengenkripsi kata sandi untuk %s", m.Email)
+	}
+
+	newUser := models.User{
+		Nama:         strings.TrimSpace(m.NamaLengkap),
+		Email:        emailLower,
+		Password:     string(hashed),
+		NoHp:         strings.TrimSpace(m.NomorHP),
+		Institusi:    institusi,
+		FotoProfil:   m.FilePasFoto,
+		Role:         "peserta",
+		StatusAkun:   "aktif",
+		StatusMagang: "aktif",
+	}
+	if errCreate := tx.Create(&newUser).Error; errCreate != nil {
+		return false, "", fmt.Errorf("Gagal membuat akun untuk %s: %w", m.Email, errCreate)
+	}
+
+	newUID := newUser.ID
+	m.UserID = &newUID
+	m.User = newUser
+	return true, plainPass, nil
+}
+
 // [ROLE: ADMIN]
 // UpdateStatusPendaftaranMagang mengubah status pendaftaran peserta (menunggu, revisi, diterima, ditolak), menyimpan catatan checklist verifikasi berkas, serta otomatis membuat akun magang jika status diterima.
 // Endpoint: PUT /api/manajemen/admin/pendaftaran/:id/status
@@ -495,8 +782,6 @@ func UpdateStatusPendaftaranMagang(c *gin.Context) {
 		return
 	}
 
-	log.Println("DEBUG - Input diterima:", input) // ==== HAPUS SETELAH SELESAI DEBUG ====
-
 	if input.StatusPendaftaran != "menunggu" &&
 		input.StatusPendaftaran != "revisi" &&
 		input.StatusPendaftaran != "diterima" &&
@@ -505,118 +790,383 @@ func UpdateStatusPendaftaranMagang(c *gin.Context) {
 		return
 	}
 
-	// catatan_admin wajib diisi untuk status revisi/ditolak
-	if (input.StatusPendaftaran == "revisi" || input.StatusPendaftaran == "ditolak") &&
+	// catatan_admin wajib diisi untuk status revisi/ditolak (kecuali auto-save progres silent)
+	if !input.Silent &&
+		(input.StatusPendaftaran == "revisi" || input.StatusPendaftaran == "ditolak") &&
 		strings.TrimSpace(input.CatatanAdmin) == "" {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Catatan admin wajib diisi untuk status revisi atau ditolak")
 		return
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Preload("UserPendaftaran").First(&pendaftaran, id).Error; err != nil {
+	if err := config.DB.Preload("User").First(&pendaftaran, id).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran tidak ditemukan")
 		return
 	}
 
-	pendaftaran.StatusPendaftaran = input.StatusPendaftaran
-	pendaftaran.CatatanAdmin = input.CatatanAdmin
-
-	// Hanya timpa DetailVerifikasi kalau memang dikirim (tidak kosong). Endpoint ini
-	// dipakai dua modal berbeda: ReviewModal (mengirim detail_verifikasi berisi checklist
-	// per-berkas) dan DetailModal (keputusan akhir terima/tolak, TIDAK mengirim field ini
-	// sama sekali). Tanpa pengecekan ini, DetailModal secara tidak sengaja menghapus
-	// checklist yang sudah disetujui di ReviewModal, karena field kosong dari JSON
-	// otomatis jadi string kosong dan menimpa data yang sudah tersimpan.
-	if input.DetailVerifikasi != "" {
-		pendaftaran.DetailVerifikasi = input.DetailVerifikasi
-	}
-
-	if input.StatusPendaftaran == "diterima" {
-		if input.PosisiBidang != "" {
-			pendaftaran.PosisiBidang = input.PosisiBidang
-		}
-		if input.TanggalMulai != "" {
-			pendaftaran.TanggalMulai = input.TanggalMulai
-		}
-
-		// Otomatis buat atau tautkan akun UserManajemen (role: peserta)
-		if pendaftaran.AkunPesertaID == nil {
-			var existingUser models.UserManajemen
-			if err := config.DB.Where("email = ?", pendaftaran.Email).First(&existingUser).Error; err == nil {
-				// Sudah ada akun UserManajemen dengan email ini, tautkan dan pastikan status aktif
-				pendaftaran.AkunPesertaID = &existingUser.ID
-				config.DB.Model(&existingUser).Updates(map[string]interface{}{
-					"nama":          pendaftaran.NamaLengkap,
-					"status_akun":   "aktif",
-					"status_magang": "aktif",
-					"no_hp":         pendaftaran.NomorHP,
-					"foto_profil":   pendaftaran.FilePasFoto,
-				})
-			} else {
-				// Ambil hash password dari UserPendaftaran
-				passwordHash := pendaftaran.UserPendaftaran.Password
-				if passwordHash == "" {
-					plainPassword := "Magang@" + time.Now().Format("2006")
-					hashed, _ := bcrypt.GenerateFromPassword([]byte(plainPassword), bcrypt.DefaultCost)
-					passwordHash = string(hashed)
-				}
-
-				newUser := models.UserManajemen{
-					Nama:         pendaftaran.NamaLengkap,
-					Email:        pendaftaran.Email,
-					Password:     passwordHash,
-					Role:         "peserta",
-					StatusAkun:   "aktif",
-					StatusMagang: "aktif",
-					NoHp:         pendaftaran.NomorHP,
-					FotoProfil:   pendaftaran.FilePasFoto,
-				}
-				if err := config.DB.Create(&newUser).Error; err == nil {
-					pendaftaran.AkunPesertaID = &newUser.ID
-				} else {
-					log.Println("Gagal membuat akun peserta otomatis:", err)
-				}
+	// Mode auto-save checklist (silent) hanya menyimpan DetailVerifikasi tanpa mengubah status kelompok secara final
+	if input.Silent {
+		if input.DetailVerifikasi != "" {
+			pendaftaran.DetailVerifikasi = input.DetailVerifikasi
+			if err := config.DB.Model(&pendaftaran).Update("detail_verifikasi", input.DetailVerifikasi).Error; err != nil {
+				utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyimpan progres verifikasi")
+				return
+			}
+			if pendaftaran.KelompokID != nil {
+				syncCollectiveChecklistForGroup(config.DB, *pendaftaran.KelompokID, pendaftaran.ID, input.DetailVerifikasi)
 			}
 		}
-	}
-
-	// Kalau keputusan dibatalkan/diubah, surat yang sudah terbit harus dicabut
-	// lewat menu Surat Penerimaan, bukan dihapus diam-diam di sini.
-	// Yang dilakukan hanya melepas tautannya bila status bukan lagi 'diterima'.
-	if input.StatusPendaftaran != "diterima" {
-		pendaftaran.SuratPenerimaanID = nil
-	}
-
-	if err := config.DB.Save(&pendaftaran).Error; err != nil {
-		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal memperbarui status pendaftaran")
+		utils.SuccessResponse(c, http.StatusOK, "Progres verifikasi berhasil disimpan", pendaftaran)
 		return
 	}
 
-	if !input.Silent {
-		go func() {
-			if pendaftaran.StatusPendaftaran == "diterima" {
-				subject := emailtemplates.SubjectAkunPesertaDibuat()
-				body := emailtemplates.TemplateAkunPesertaDibuat(
-					pendaftaran.NamaLengkap,
-					pendaftaran.Email,
-					"Gunakan kata sandi akun pendaftaran Anda",
-				)
-				if err := services.SendEmail(pendaftaran.Email, subject, body); err != nil {
-					log.Println("Gagal mengirim email akun peserta diterima:", err)
+	// ── JALUR KELOMPOK ────────────────────────────────────────────────────────
+	if pendaftaran.KelompokID != nil {
+		type memberCredential struct {
+			Nama      string
+			Email     string
+			Peran     string
+			Urutan    int
+			Created   bool
+			PlainPass string
+		}
+
+		var kelompok models.KelompokPendaftaran
+		var anggotaList []models.PendaftaranMagang
+		var ketuaRecord models.PendaftaranMagang
+		var credentials []memberCredential
+		var httpErrStatus int
+		var httpErrMsg string
+
+		errTx := config.DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.First(&kelompok, *pendaftaran.KelompokID).Error; err != nil {
+				httpErrStatus = http.StatusNotFound
+				httpErrMsg = "Data kelompok pendaftaran tidak ditemukan"
+				return err
+			}
+			if err := tx.Preload("User").Where("kelompok_id = ?", kelompok.ID).Order("urutan_anggota asc").Find(&anggotaList).Error; err != nil {
+				httpErrStatus = http.StatusInternalServerError
+				httpErrMsg = "Gagal memuat daftar anggota kelompok"
+				return err
+			}
+			if len(anggotaList) == 0 {
+				httpErrStatus = http.StatusBadRequest
+				httpErrMsg = "Anggota kelompok tidak ditemukan"
+				return fmt.Errorf("%s", httpErrMsg)
+			}
+
+			statusSebelumnya := kelompok.StatusKelompok
+			kelompok.StatusKelompok = input.StatusPendaftaran
+			kelompok.CatatanAdmin = input.CatatanAdmin
+
+			if input.StatusPendaftaran == "revisi" {
+				if statusSebelumnya != "revisi" || kelompok.BatasRevisiPada == nil {
+					sekarang := utils.SekarangWIB()
+					batas := utils.HitungBatasRevisi(sekarang, kelompok.TanggalMulai)
+					kelompok.RevisiDimintaPada = &sekarang
+					kelompok.BatasRevisiPada = &batas
+					kelompok.PengingatRevisiTerakhir = ""
 				}
 			} else {
-				subject := emailtemplates.SubjectStatusPendaftaran(pendaftaran.StatusPendaftaran)
-				body := emailtemplates.TemplateStatusPendaftaran(
-					pendaftaran.NamaLengkap,
-					pendaftaran.StatusPendaftaran,
-					pendaftaran.CatatanAdmin,
+				kelompok.RevisiDimintaPada = nil
+				kelompok.BatasRevisiPada = nil
+				kelompok.PengingatRevisiTerakhir = ""
+			}
+
+			if input.StatusPendaftaran == "diterima" {
+				targetBidang, validMulai, validSelesai, stCode, errVal := validateBidangDanJadwalPenerimaan(
+					tx, statusSebelumnya,
+					kelompok.PosisiBidang, kelompok.TanggalMulai, kelompok.TanggalSelesai,
+					input.PosisiBidang, input.TanggalMulai, input.TanggalSelesai,
+					int64(len(anggotaList)), kelompok.ID, 0,
 				)
-				if err := services.SendEmail(pendaftaran.Email, subject, body); err != nil {
-					log.Println("Gagal mengirim email status pendaftaran:", err)
+				if errVal != nil {
+					httpErrStatus = stCode
+					httpErrMsg = errVal.Error()
+					return errVal
+				}
+				kelompok.PosisiBidang = targetBidang
+				kelompok.TanggalMulai = validMulai
+				kelompok.TanggalSelesai = validSelesai
+				if statusSebelumnya != "diterima" || kelompok.DiterimaPada == nil {
+					nowDet := utils.SekarangWIB()
+					kelompok.DiterimaPada = &nowDet
+				}
+			} else {
+				kelompok.DiterimaPada = nil
+			}
+
+			if err := tx.Save(&kelompok).Error; err != nil {
+				httpErrStatus = http.StatusInternalServerError
+				httpErrMsg = "Gagal memperbarui status kelompok"
+				return err
+			}
+
+			for i := range anggotaList {
+				m := &anggotaList[i]
+				m.StatusPendaftaran = input.StatusPendaftaran
+				m.CatatanAdmin = input.CatatanAdmin
+				m.RevisiDimintaPada = kelompok.RevisiDimintaPada
+				m.BatasRevisiPada = kelompok.BatasRevisiPada
+				m.PengingatRevisiTerakhir = kelompok.PengingatRevisiTerakhir
+				if input.DetailVerifikasi != "" && m.ID == pendaftaran.ID {
+					m.DetailVerifikasi = input.DetailVerifikasi
+				}
+
+				if input.StatusPendaftaran == "diterima" {
+					m.PosisiBidang = kelompok.PosisiBidang
+					m.TanggalMulai = kelompok.TanggalMulai
+					m.TanggalSelesai = kelompok.TanggalSelesai
+					m.DiterimaPada = kelompok.DiterimaPada
+
+					createdNew, plainPass, errAkun := aktifkanAtauBuatAkunPesertaTx(tx, m)
+					if errAkun != nil {
+						httpErrStatus = http.StatusBadRequest
+						httpErrMsg = errAkun.Error()
+						return errAkun
+					}
+					credentials = append(credentials, memberCredential{
+						Nama:      m.NamaLengkap,
+						Email:     m.Email,
+						Peran:     m.PeranKelompok,
+						Urutan:    m.UrutanAnggota,
+						Created:   createdNew,
+						PlainPass: plainPass,
+					})
+				} else {
+					m.SuratPenerimaanID = nil
+					m.DiterimaPada = nil
+					if uid := m.GetUserID(); uid > 0 {
+						_ = tx.Model(&models.User{}).Where("id = ? AND role = 'peserta'", uid).Update("role", "pendaftar").Error
+						if m.User.Role == "peserta" {
+							m.User.Role = "pendaftar"
+						}
+					}
+				}
+
+				if err := tx.Save(m).Error; err != nil {
+					httpErrStatus = http.StatusInternalServerError
+					httpErrMsg = "Gagal memperbarui status anggota tim"
+					return err
+				}
+
+				if m.PeranKelompok == "ketua" || m.UrutanAnggota == 1 {
+					ketuaRecord = *m
+				}
+				if m.ID == pendaftaran.ID {
+					pendaftaran = *m
 				}
 			}
-		}()
+
+			if input.DetailVerifikasi != "" {
+				syncCollectiveChecklistForGroup(tx, kelompok.ID, pendaftaran.ID, input.DetailVerifikasi)
+			}
+			return nil
+		})
+
+		if errTx != nil {
+			if httpErrStatus == 0 {
+				httpErrStatus = http.StatusInternalServerError
+			}
+			if httpErrMsg == "" {
+				httpErrMsg = "Gagal memperbarui status pendaftaran kelompok"
+			}
+			utils.ErrorResponse(c, httpErrStatus, httpErrMsg)
+			return
+		}
+
+		// Kirim email & notifikasi setelah transaksi sukses
+		go func(kf models.KelompokPendaftaran, kr models.PendaftaranMagang, creds []memberCredential, ang []models.PendaftaranMagang) {
+			if kf.StatusKelompok == "diterima" {
+				itemsEmail := make([]emailtemplates.AnggotaTimEmailItem, 0, len(creds))
+				for _, cr := range creds {
+					itemsEmail = append(itemsEmail, emailtemplates.AnggotaTimEmailItem{
+						Urutan: cr.Urutan,
+						Peran:  cr.Peran,
+						Nama:   cr.Nama,
+						Email:  cr.Email,
+					})
+				}
+				// 1. Email ringkasan tim ke Ketua (TANPA password anggota)
+				subjKetua := emailtemplates.SubjectTimDiterimaKetua(kf.KodeTim)
+				bodyKetua := emailtemplates.TemplateTimDiterimaKetua(
+					kr.NamaLengkap, kf.KodeTim, kf.PosisiBidang, kf.TanggalMulai, kf.TanggalSelesai, itemsEmail,
+				)
+				if err := services.SendEmail(kr.Email, subjKetua, bodyKetua); err != nil {
+					log.Println("Gagal mengirim email tim diterima ke ketua:", err)
+				}
+
+				// 2. Email kredensial acak pribadi masing-masing ke tiap anggota baru
+				for _, cr := range creds {
+					if !cr.Created || cr.PlainPass == "" {
+						continue
+					}
+					subjAnggota := emailtemplates.SubjectAkunPesertaDibuat()
+					bodyAnggota := emailtemplates.TemplateAkunPesertaAnggotaTim(
+						cr.Nama, kr.NamaLengkap, kf.KodeTim, kf.PosisiBidang,
+						kf.TanggalMulai, kf.TanggalSelesai, cr.Email, cr.PlainPass,
+					)
+					if err := services.SendEmail(cr.Email, subjAnggota, bodyAnggota); err != nil {
+						log.Println("Gagal mengirim email kredensial ke anggota", cr.Email, ":", err)
+					}
+				}
+
+				// Notifikasi in-app admin untuk penugasan mentor & surat per peserta
+				for _, m := range ang {
+					mCopy := m
+					if mCopy.MentorID == nil {
+						services.KirimNotifikasiAdmin(
+							"mentor_belum_ditugaskan",
+							"Mentor belum ditugaskan",
+							fmt.Sprintf("%s (Tim %s) sudah diterima dan akun aktif. Tentukan mentor pembimbing.", mCopy.NamaLengkap, kf.KodeTim),
+							"pendaftaran_magangs", &mCopy.ID,
+							"/admin/peserta",
+							"tinggi", true,
+						)
+					}
+					if mCopy.SuratPenerimaanID == nil {
+						services.KirimNotifikasiAdmin(
+							"surat_belum_terbit",
+							"Surat penerimaan perlu diterbitkan",
+							fmt.Sprintf("%s (Tim %s) sudah diterima. Terbitkan surat penerimaan untuk dikirim ke institusi.", mCopy.NamaLengkap, kf.KodeTim),
+							"pendaftaran_magangs", &mCopy.ID,
+							"/admin/surat-penerimaan",
+							"tinggi", true,
+						)
+					}
+				}
+			} else {
+				batasRevisiText := ""
+				if kf.BatasRevisiPada != nil {
+					batasRevisiText = utils.FormatTanggalWaktuWIB(*kf.BatasRevisiPada)
+				}
+				subj := emailtemplates.SubjectStatusPendaftaran(kf.StatusKelompok)
+				body := emailtemplates.TemplateStatusPendaftaranDenganBatas(
+					kr.NamaLengkap, kf.StatusKelompok, kf.CatatanAdmin, batasRevisiText,
+				)
+				if err := services.SendEmail(kr.Email, subj, body); err != nil {
+					log.Println("Gagal mengirim email status kelompok:", err)
+				}
+			}
+		}(kelompok, ketuaRecord, credentials, anggotaList)
+
+		utils.SuccessResponse(c, http.StatusOK, "Status pendaftaran kelompok berhasil diperbarui", pendaftaran)
+		return
 	}
+
+	// ── JALUR INDIVIDU ────────────────────────────────────────────────────────
+	statusSebelumnya := pendaftaran.StatusPendaftaran
+	var httpErrStatus int
+	var httpErrMsg string
+
+	errIndTx := config.DB.Transaction(func(tx *gorm.DB) error {
+		pendaftaran.StatusPendaftaran = input.StatusPendaftaran
+		pendaftaran.CatatanAdmin = input.CatatanAdmin
+
+		if input.StatusPendaftaran == "revisi" {
+			if statusSebelumnya != "revisi" || pendaftaran.BatasRevisiPada == nil {
+				sekarang := utils.SekarangWIB()
+				batas := utils.HitungBatasRevisi(sekarang, pendaftaran.TanggalMulai)
+				pendaftaran.RevisiDimintaPada = &sekarang
+				pendaftaran.BatasRevisiPada = &batas
+				pendaftaran.PengingatRevisiTerakhir = ""
+			}
+		} else {
+			pendaftaran.RevisiDimintaPada = nil
+			pendaftaran.BatasRevisiPada = nil
+			pendaftaran.PengingatRevisiTerakhir = ""
+		}
+
+		if input.DetailVerifikasi != "" {
+			pendaftaran.DetailVerifikasi = input.DetailVerifikasi
+		}
+
+		if input.StatusPendaftaran == "diterima" {
+			targetBidang, validMulai, validSelesai, stCode, errVal := validateBidangDanJadwalPenerimaan(
+				tx, statusSebelumnya,
+				pendaftaran.PosisiBidang, pendaftaran.TanggalMulai, pendaftaran.TanggalSelesai,
+				input.PosisiBidang, input.TanggalMulai, input.TanggalSelesai,
+				1, 0, pendaftaran.ID,
+			)
+			if errVal != nil {
+				httpErrStatus = stCode
+				httpErrMsg = errVal.Error()
+				return errVal
+			}
+			pendaftaran.PosisiBidang = targetBidang
+			pendaftaran.TanggalMulai = validMulai
+			pendaftaran.TanggalSelesai = validSelesai
+
+			if statusSebelumnya != "diterima" || pendaftaran.DiterimaPada == nil {
+				nowDiterima := utils.SekarangWIB()
+				pendaftaran.DiterimaPada = &nowDiterima
+			}
+
+			if _, _, errAkun := aktifkanAtauBuatAkunPesertaTx(tx, &pendaftaran); errAkun != nil {
+				log.Println("Gagal mengaktifkan akun peserta otomatis:", errAkun)
+			}
+		} else {
+			pendaftaran.SuratPenerimaanID = nil
+			pendaftaran.DiterimaPada = nil
+			if uid := pendaftaran.GetUserID(); uid > 0 {
+				_ = tx.Model(&models.User{}).Where("id = ? AND role = 'peserta'", uid).Update("role", "pendaftar").Error
+				if pendaftaran.User.Role == "peserta" {
+					pendaftaran.User.Role = "pendaftar"
+				}
+			}
+		}
+
+		if err := tx.Save(&pendaftaran).Error; err != nil {
+			httpErrStatus = http.StatusInternalServerError
+			httpErrMsg = "Gagal memperbarui status pendaftaran"
+			return err
+		}
+		return nil
+	})
+	if errIndTx != nil {
+		if httpErrStatus == 0 {
+			httpErrStatus = http.StatusInternalServerError
+		}
+		if httpErrMsg == "" {
+			httpErrMsg = "Gagal memperbarui status pendaftaran"
+		}
+		utils.ErrorResponse(c, httpErrStatus, httpErrMsg)
+		return
+	}
+
+	namaEmail := pendaftaran.NamaLengkap
+	emailTujuan := pendaftaran.Email
+	statusBaru := pendaftaran.StatusPendaftaran
+	catatanAdmin := pendaftaran.CatatanAdmin
+	batasRevisiText := ""
+	if pendaftaran.BatasRevisiPada != nil {
+		batasRevisiText = utils.FormatTanggalWaktuWIB(*pendaftaran.BatasRevisiPada)
+	}
+
+	go func() {
+		if statusBaru == "diterima" {
+			subject := emailtemplates.SubjectAkunPesertaDibuat()
+			body := emailtemplates.TemplateAkunPesertaDibuat(
+				namaEmail,
+				emailTujuan,
+				"Gunakan kata sandi akun pendaftaran Anda",
+			)
+			if err := services.SendEmail(emailTujuan, subject, body); err != nil {
+				log.Println("Gagal mengirim email akun peserta diterima:", err)
+			}
+		} else {
+			subject := emailtemplates.SubjectStatusPendaftaran(statusBaru)
+			body := emailtemplates.TemplateStatusPendaftaranDenganBatas(
+				namaEmail,
+				statusBaru,
+				catatanAdmin,
+				batasRevisiText,
+			)
+			if err := services.SendEmail(emailTujuan, subject, body); err != nil {
+				log.Println("Gagal mengirim email status pendaftaran:", err)
+			}
+		}
+	}()
 
 	// Notifikasi in-app: peserta baru diterima tapi belum punya mentor pembimbing
 	if pendaftaran.StatusPendaftaran == "diterima" && pendaftaran.MentorID == nil {
@@ -656,13 +1206,21 @@ func RevisiDokumenPendaftaranMagang(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("user_pendaftaran_id = ?", userID).First(&pendaftaran).Error; err != nil {
+	if err := config.DB.Where("user_id = ? AND status_pendaftaran != 'draft'", userID).Order("id desc").First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran tidak ditemukan")
+		return
+	}
+	if pendaftaran.KelompokID != nil {
+		RevisiDokumenKelompok(c)
 		return
 	}
 
 	if pendaftaran.StatusPendaftaran != "revisi" {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Dokumen hanya dapat diperbaiki jika status pendaftaran revisi")
+		return
+	}
+	if pendaftaran.BatasRevisiPada != nil && utils.SekarangWIB().After(*pendaftaran.BatasRevisiPada) {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Batas waktu perbaikan berkas telah berakhir sehingga dokumen tidak dapat direvisi lagi")
 		return
 	}
 
@@ -826,6 +1384,9 @@ func RevisiDokumenPendaftaranMagang(c *gin.Context) {
 		pendaftaran.CatatanAdmin = ""
 		pendaftaran.DetailVerifikasi = string(updatedDetailJSON)
 		pendaftaran.CatatanPeserta = c.PostForm("catatan")
+		pendaftaran.RevisiDimintaPada = nil
+		pendaftaran.BatasRevisiPada = nil
+		pendaftaran.PengingatRevisiTerakhir = ""
 
 		if err := config.DB.Save(&pendaftaran).Error; err != nil {
 			// DB gagal → buang file BARU, file lama tetap dipertahankan
@@ -879,9 +1440,21 @@ func GetDetailPendaftaranMagang(c *gin.Context) {
 	id := c.Param("id")
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.First(&pendaftaran, id).Error; err != nil {
+	if err := config.DB.
+		Preload("User").
+		Preload("Kelompok").
+		Preload("Kelompok.Anggota", func(tx *gorm.DB) *gorm.DB {
+			return tx.Order("urutan_anggota asc")
+		}).
+		First(&pendaftaran, id).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran tidak ditemukan")
 		return
+	}
+
+	if kal, errKal := utils.MuatKalenderKerja(config.DB); errKal == nil {
+		pendaftaran.MinTanggalMulaiEfektif = kal.HariKerjaBerikutnya(utils.TanggalHariIni())
+	} else {
+		pendaftaran.MinTanggalMulaiEfektif = utils.SekarangWIB().AddDate(0, 0, 1).Format("2006-01-02")
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Detail pendaftaran berhasil diambil", pendaftaran)

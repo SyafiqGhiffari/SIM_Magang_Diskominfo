@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"sim-magang-backend/config"
-	"sim-magang-backend/models"
 	"sim-magang-backend/utils"
 )
 
@@ -17,11 +16,11 @@ func SinkronStatusMagang() {
 	hariIni := utils.TanggalHariIni()
 
 	if err := config.DB.Exec(`
-		UPDATE user_manajemens u
+		UPDATE users u
 		LEFT JOIN pendaftaran_magangs p
 			ON p.id = (
 				SELECT p2.id FROM pendaftaran_magangs p2
-				WHERE p2.akun_peserta_id = u.id
+				WHERE p2.user_id = u.id
 				ORDER BY p2.id DESC LIMIT 1
 			)
 		SET u.status_magang = 'selesai'
@@ -33,11 +32,11 @@ func SinkronStatusMagang() {
 	}
 
 	if err := config.DB.Exec(`
-		UPDATE user_manajemens u
+		UPDATE users u
 		LEFT JOIN pendaftaran_magangs p
 			ON p.id = (
 				SELECT p2.id FROM pendaftaran_magangs p2
-				WHERE p2.akun_peserta_id = u.id
+				WHERE p2.user_id = u.id
 				ORDER BY p2.id DESC LIMIT 1
 			)
 		SET u.status_magang = 'aktif'
@@ -49,68 +48,20 @@ func SinkronStatusMagang() {
 	}
 }
 
-// SinkronSemuaAkunPeserta memastikan semua data pendaftaran berstatus 'diterima'
-// memiliki akun UserManajemen yang sinkron (menggunakan email aktif pribadi & password UserPendaftaran).
+// SinkronSemuaAkunPeserta memastikan semua pendaftar yang sudah berstatus 'diterima'
+// memiliki role 'peserta' dan status_akun 'aktif' pada tabel users terpadu.
 func SinkronSemuaAkunPeserta() {
-	var pendaftaranList []models.PendaftaranMagang
-	if err := config.DB.Preload("UserPendaftaran").Where("status_pendaftaran = 'diterima'").Find(&pendaftaranList).Error; err != nil {
-		log.Println("[sync-akun] gagal memuat pendaftaran diterima:", err)
-		return
-	}
-
-	for _, p := range pendaftaranList {
-		if p.Email == "" || p.UserPendaftaran.Password == "" {
-			continue
-		}
-
-		if p.AkunPesertaID != nil {
-			var user models.UserManajemen
-			if err := config.DB.First(&user, *p.AkunPesertaID).Error; err == nil {
-				updates := map[string]interface{}{}
-				if user.Email != p.Email {
-					var conflict models.UserManajemen
-					if errConf := config.DB.Where("email = ? AND id != ?", p.Email, user.ID).First(&conflict).Error; errConf != nil {
-						updates["email"] = p.Email
-					}
-				}
-				if user.Password != p.UserPendaftaran.Password {
-					updates["password"] = p.UserPendaftaran.Password
-				}
-				if user.StatusAkun != "aktif" {
-					updates["status_akun"] = "aktif"
-				}
-				if user.Nama != p.NamaLengkap {
-					updates["nama"] = p.NamaLengkap
-				}
-				if len(updates) > 0 {
-					config.DB.Model(&user).Updates(updates)
-				}
-			}
-		} else {
-			var existingUser models.UserManajemen
-			if err := config.DB.Where("email = ?", p.Email).First(&existingUser).Error; err == nil {
-				config.DB.Model(&existingUser).Updates(map[string]interface{}{
-					"password":    p.UserPendaftaran.Password,
-					"status_akun": "aktif",
-					"nama":        p.NamaLengkap,
-				})
-				config.DB.Model(&p).Update("akun_peserta_id", existingUser.ID)
-			} else {
-				newUser := models.UserManajemen{
-					Nama:         p.NamaLengkap,
-					Email:        p.Email,
-					Password:     p.UserPendaftaran.Password,
-					Role:         "peserta",
-					StatusAkun:   "aktif",
-					StatusMagang: "aktif",
-					NoHp:         p.NomorHP,
-					FotoProfil:   p.FilePasFoto,
-				}
-				if errCreate := config.DB.Create(&newUser).Error; errCreate == nil {
-					config.DB.Model(&p).Update("akun_peserta_id", newUser.ID)
-				}
-			}
-		}
+	if err := config.DB.Exec(`
+		UPDATE users u
+		JOIN pendaftaran_magangs p ON p.user_id = u.id
+		SET u.role = 'peserta',
+			u.status_akun = 'aktif',
+			u.status_magang = CASE WHEN COALESCE(u.status_magang, '') = '' THEN 'aktif' ELSE u.status_magang END,
+			u.no_hp = CASE WHEN COALESCE(u.no_hp, '') = '' THEN COALESCE(p.nomor_hp, '') ELSE u.no_hp END,
+			u.foto_profil = CASE WHEN COALESCE(u.foto_profil, '') = '' THEN COALESCE(p.file_pas_foto, '') ELSE u.foto_profil END
+		WHERE p.status_pendaftaran = 'diterima' AND u.role = 'pendaftar'
+	`).Error; err != nil {
+		log.Println("[sync-akun] gagal menyinkronkan role peserta:", err)
 	}
 }
 

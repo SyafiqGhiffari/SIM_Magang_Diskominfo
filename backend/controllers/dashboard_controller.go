@@ -31,9 +31,11 @@ type barisAngka struct {
 }
 
 type barisKuotaBidang struct {
-	Nama   string `json:"nama"`
-	Kuota  int    `json:"kuota"`
-	Terisi int    `json:"terisi"`
+	Nama     string `json:"nama"`
+	Kuota    int    `json:"kuota"`
+	Terisi   int    `json:"terisi"`
+	Antrean  int    `json:"antrean"`
+	Terpesan int    `json:"terpesan"`
 }
 
 type barisBebanMentor struct {
@@ -93,9 +95,6 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	sekarang := utils.SekarangWIB()
 	hariIni := utils.TanggalHariIni()
 	batasTertunda := sekarang.AddDate(0, 0, -3)
-
-	// Rentang grafik tren pendaftaran — hanya nilai yang diizinkan yang diterima,
-	// supaya query tidak bisa dipaksa memindai puluhan tahun ke belakang.
 	jumlahBulan := 6
 	switch c.Query("bulan") {
 	case "3":
@@ -105,7 +104,7 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	}
 
 	// ─────────────────────────────────────────────────────────────
-	// LAPIS 1 — Antrean pekerjaan
+	// Antrean pekerjaan
 	// ─────────────────────────────────────────────────────────────
 	hitungPendaftaran := func(kondisi string, args ...interface{}) int {
 		var n int64
@@ -117,12 +116,12 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	menungguLebih3Hari := hitungPendaftaran("status_pendaftaran = ? AND created_at < ?", "menunggu", batasTertunda)
 	perluRevisi := hitungPendaftaran("status_pendaftaran = ?", "revisi")
 	suratBelumTerbit := hitungPendaftaran("status_pendaftaran = ? AND surat_penerimaan_id IS NULL", "diterima")
-	akunBelumDibuat := hitungPendaftaran("status_pendaftaran = ? AND akun_peserta_id IS NULL", "diterima")
+	akunBelumDibuat := hitungPendaftaran("status_pendaftaran = ? AND (user_id IS NULL OR user_id IN (SELECT id FROM users WHERE role != 'peserta'))", "diterima")
 	belumPunyaMentor := hitungPendaftaran(
-		"akun_peserta_id IS NOT NULL AND mentor_id IS NULL AND tanggal_selesai >= ?", hariIni)
+		"status_pendaftaran = 'diterima' AND user_id IN (SELECT id FROM users WHERE role = 'peserta' AND status_akun = 'aktif' AND status_magang != 'selesai') AND mentor_id IS NULL AND (tanggal_selesai IS NULL OR tanggal_selesai >= ?)", hariIni)
 	sertifikatTertunda := hitungPendaftaran(
-		"akun_peserta_id IS NOT NULL AND akun_peserta_id NOT IN (SELECT akun_peserta_id FROM sertifikats) "+
-			"AND (tanggal_selesai < ? OR akun_peserta_id IN (SELECT peserta_id FROM penilaian_magangs WHERE status_penilaian = 'final'))", hariIni)
+		"status_pendaftaran = 'diterima' AND user_id IN (SELECT id FROM users WHERE role = 'peserta') AND user_id NOT IN (SELECT akun_peserta_id FROM sertifikats) "+
+			"AND (tanggal_selesai < ? OR user_id IN (SELECT peserta_id FROM penilaian_magangs WHERE status_penilaian = 'final'))", hariIni)
 
 	var chatBelumDibalas int64
 	db.Table("chat_sessions").
@@ -179,16 +178,27 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	// ─────────────────────────────────────────────────────────────
 	var kuotaBidang []barisKuotaBidang
 	db.Raw(`
-		SELECT b.nama                 AS nama,
-		       b.kuota                AS kuota,
-		       COALESCE(t.terisi, 0)  AS terisi
+		SELECT b.nama                                        AS nama,
+		       b.kuota                                       AS kuota,
+		       COALESCE(t.terisi, 0)                         AS terisi,
+		       COALESCE(q.antrean, 0)                        AS antrean,
+		       COALESCE(t.terisi, 0) + COALESCE(q.antrean, 0) AS terpesan
 		FROM bidang_magangs b
 		LEFT JOIN (
-			SELECT posisi_bidang, COUNT(*) AS terisi
-			FROM pendaftaran_magangs
-			WHERE status_pendaftaran = 'diterima' AND tanggal_selesai >= ?
-			GROUP BY posisi_bidang
+			SELECT p.posisi_bidang, COUNT(*) AS terisi
+			FROM pendaftaran_magangs p
+			LEFT JOIN users u ON u.id = p.user_id
+			WHERE p.status_pendaftaran = 'diterima'
+			  AND (p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?)
+			  AND (u.id IS NULL OR (u.status_akun = 'aktif' AND u.status_magang != 'selesai'))
+			GROUP BY p.posisi_bidang
 		) t ON t.posisi_bidang = b.nama
+		LEFT JOIN (
+			SELECT p.posisi_bidang, COUNT(*) AS antrean
+			FROM pendaftaran_magangs p
+			WHERE p.status_pendaftaran IN ('menunggu', 'revisi')
+			GROUP BY p.posisi_bidang
+		) q ON q.posisi_bidang = b.nama
 		WHERE b.is_active = 1
 		ORDER BY b.nama ASC
 	`, hariIni).Scan(&kuotaBidang)
@@ -202,13 +212,17 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 		       u.kapasitas_bimbingan       AS kapasitas,
 		       COALESCE(m.jumlah, 0)       AS bimbingan,
 		       u.is_online                 AS is_online
-		FROM user_manajemens u
+		FROM users u
 		LEFT JOIN bidang_magangs b ON b.id = u.bidang_id
 		LEFT JOIN (
-			SELECT mentor_id, COUNT(*) AS jumlah
-			FROM pendaftaran_magangs
-			WHERE mentor_id IS NOT NULL AND tanggal_selesai >= ?
-			GROUP BY mentor_id
+			SELECT p.mentor_id, COUNT(*) AS jumlah
+			FROM pendaftaran_magangs p
+			LEFT JOIN users pu ON pu.id = p.user_id
+			WHERE p.mentor_id IS NOT NULL
+			  AND p.status_pendaftaran = 'diterima'
+			  AND (p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?)
+			  AND (pu.id IS NULL OR (pu.status_akun = 'aktif' AND pu.status_magang != 'selesai'))
+			GROUP BY p.mentor_id
 		) m ON m.mentor_id = u.id
 		WHERE u.role = 'mentor' AND u.status_akun = 'aktif'
 		ORDER BY bimbingan DESC, u.nama ASC
@@ -217,13 +231,17 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	batas30Hari := sekarang.AddDate(0, 0, 30).Format("2006-01-02")
 	var akanSelesai []barisAkanSelesai
 	db.Raw(`
-		SELECT p.akun_peserta_id                          AS peserta_id,
+		SELECT p.user_id                                  AS peserta_id,
 		       p.nama_lengkap                             AS nama,
 		       p.posisi_bidang                            AS bidang,
 		       DATE_FORMAT(p.tanggal_selesai, '%Y-%m-%d') AS tanggal_selesai,
 		       DATEDIFF(p.tanggal_selesai, ?)             AS sisa_hari
 		FROM pendaftaran_magangs p
-		WHERE p.akun_peserta_id IS NOT NULL
+		JOIN users u ON u.id = p.user_id
+		WHERE p.status_pendaftaran = 'diterima'
+		  AND u.role = 'peserta'
+		  AND u.status_akun = 'aktif'
+		  AND u.status_magang = 'aktif'
 		  AND p.tanggal_selesai >= ?
 		  AND p.tanggal_selesai <= ?
 		ORDER BY p.tanggal_selesai ASC
@@ -243,9 +261,9 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 		       COUNT(pr.id)                            AS total,
 		       ROUND(SUM(pr.status IN ('hadir','terlambat')) * 100 / COUNT(pr.id)) AS persen,
 		       u.is_online                 AS is_online
-		FROM user_manajemens u
+		FROM users u
 		JOIN presensis pr ON pr.peserta_id = u.id
-		LEFT JOIN pendaftaran_magangs p ON p.akun_peserta_id = u.id
+		LEFT JOIN pendaftaran_magangs p ON p.user_id = u.id
 		WHERE u.role = 'peserta'
 		  AND u.status_akun = 'aktif'
 		  AND u.status_magang = 'aktif'
@@ -258,11 +276,11 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 	`, awal30Presensi, hariIni).Scan(&pesertaBermasalah)
 
 	var pesertaAktif, pesertaAlumni, jumlahMentor int64
-	db.Model(&models.UserManajemen{}).
+	db.Model(&models.User{}).
 		Where("role = ? AND status_akun = ? AND status_magang = ?", "peserta", "aktif", "aktif").Count(&pesertaAktif)
-	db.Model(&models.UserManajemen{}).
+	db.Model(&models.User{}).
 		Where("role = ? AND status_magang = ?", "peserta", "selesai").Count(&pesertaAlumni)
-	db.Model(&models.UserManajemen{}).
+	db.Model(&models.User{}).
 		Where("role = ? AND status_akun = ?", "mentor", "aktif").Count(&jumlahMentor)
 
 	// ─────────────────────────────────────────────────────────────
@@ -278,6 +296,7 @@ func GetRingkasanDashboardAdmin(c *gin.Context) {
 		       COUNT(*)                         AS jumlah
 		FROM pendaftaran_magangs
 		WHERE created_at >= ?
+		  AND status_pendaftaran != 'draft'
 		GROUP BY bulan, status
 		ORDER BY bulan ASC
 	`, awalTren).Scan(&trenMentah)
@@ -412,14 +431,14 @@ func AdminHitunganAntrean(c *gin.Context) {
 	db.Model(&models.PendaftaranMagang{}).Where("status_pendaftaran = ? AND surat_penerimaan_id IS NULL", "diterima").Count(&suratBelumTerbit)
 
 	var akunBelumDibuat int64
-	db.Model(&models.PendaftaranMagang{}).Where("status_pendaftaran = ? AND akun_peserta_id IS NULL", "diterima").Count(&akunBelumDibuat)
+	db.Model(&models.PendaftaranMagang{}).Where("status_pendaftaran = ? AND (user_id IS NULL OR user_id IN (SELECT id FROM users WHERE role != 'peserta'))", "diterima").Count(&akunBelumDibuat)
 
 	var belumPunyaMentor int64
-	db.Model(&models.PendaftaranMagang{}).Where("akun_peserta_id IS NOT NULL AND mentor_id IS NULL AND tanggal_selesai >= ?", hariIni).Count(&belumPunyaMentor)
+	db.Model(&models.PendaftaranMagang{}).Where("status_pendaftaran = 'diterima' AND user_id IN (SELECT id FROM users WHERE role = 'peserta' AND status_akun = 'aktif' AND status_magang != 'selesai') AND mentor_id IS NULL AND (tanggal_selesai IS NULL OR tanggal_selesai >= ?)", hariIni).Count(&belumPunyaMentor)
 
 	var sertifikatTertunda int64
 	db.Model(&models.PendaftaranMagang{}).
-		Where("akun_peserta_id IS NOT NULL AND akun_peserta_id NOT IN (SELECT akun_peserta_id FROM sertifikats WHERE status = 'terbit' AND nomor_sertifikat != '-' AND nomor_sertifikat != '') AND (tanggal_selesai < ? OR akun_peserta_id IN (SELECT peserta_id FROM penilaian_magangs WHERE status_penilaian = 'final'))", hariIni).
+		Where("status_pendaftaran = 'diterima' AND user_id IN (SELECT id FROM users WHERE role = 'peserta') AND user_id NOT IN (SELECT akun_peserta_id FROM sertifikats WHERE status = 'terbit' AND nomor_sertifikat != '-' AND nomor_sertifikat != '') AND (tanggal_selesai < ? OR user_id IN (SELECT peserta_id FROM penilaian_magangs WHERE status_penilaian = 'final'))", hariIni).
 		Count(&sertifikatTertunda)
 
 	var chatBelumDibalas int64
@@ -460,7 +479,7 @@ func GetDashboardPeserta(c *gin.Context) {
 	_ = services.PastikanHariTerkunci(config.DB)
 
 	// 1. Ambil User Peserta
-	var user models.UserManajemen
+	var user models.User
 	if err := config.DB.First(&user, pesertaID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data peserta tidak ditemukan")
 		return
@@ -469,7 +488,7 @@ func GetDashboardPeserta(c *gin.Context) {
 	// 2. Ambil Pendaftaran Magang
 	var pendaftaran models.PendaftaranMagang
 	hasPendaftaran := config.DB.
-		Where("akun_peserta_id = ?", pesertaID).
+		Where("user_id = ?", pesertaID).
 		Order("id desc").
 		First(&pendaftaran).Error == nil
 
@@ -531,7 +550,7 @@ func GetDashboardPeserta(c *gin.Context) {
 	// 4. Data Mentor Pembimbing & Surat Penerimaan
 	var mentorData gin.H = nil
 	if hasPendaftaran && pendaftaran.MentorID != nil {
-		var mentor models.UserManajemen
+		var mentor models.User
 		if config.DB.First(&mentor, *pendaftaran.MentorID).Error == nil {
 			mentorData = gin.H{
 				"id":           mentor.ID,

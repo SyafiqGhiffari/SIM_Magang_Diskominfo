@@ -55,7 +55,7 @@ func pendaftaranPesertaMentor(mentorID, pesertaID uint) (*uint, bool) {
 	}
 	err := config.DB.Table("pendaftaran_magangs").
 		Select("id").
-		Where("akun_peserta_id = ? AND mentor_id = ?", pesertaID, mentorID).
+		Where("user_id = ? AND mentor_id = ?", pesertaID, mentorID).
 		Order("id desc").
 		Limit(1).
 		Scan(&row).Error
@@ -80,7 +80,7 @@ func pesertaIDDariToken(c *gin.Context) (uint, bool) {
 func pendaftaranAktifPeserta(pesertaID uint) *models.PendaftaranMagang {
 	var p models.PendaftaranMagang
 	err := config.DB.
-		Where("akun_peserta_id = ?", pesertaID).
+		Where("user_id = ?", pesertaID).
 		Order("id desc").
 		First(&p).Error
 	if err != nil {
@@ -163,14 +163,14 @@ func kirimEmailPengajuanIzinBaru(izinID uint) {
 		return
 	}
 
-	var peserta models.UserManajemen
+	var peserta models.User
 	if err := config.DB.First(&peserta, izin.PesertaID).Error; err != nil {
 		return
 	}
 
 	var pendaftaran models.PendaftaranMagang
 	if err := config.DB.
-		Where("akun_peserta_id = ?", izin.PesertaID).
+		Where("user_id = ?", izin.PesertaID).
 		Order("id desc").
 		First(&pendaftaran).Error; err != nil {
 		return
@@ -179,7 +179,7 @@ func kirimEmailPengajuanIzinBaru(izinID uint) {
 		return
 	}
 
-	var mentor models.UserManajemen
+	var mentor models.User
 	if err := config.DB.First(&mentor, *pendaftaran.MentorID).Error; err != nil || mentor.Email == "" {
 		return
 	}
@@ -252,7 +252,7 @@ func kirimEmailHasilIzin(izinID uint) {
 		return
 	}
 
-	var peserta models.UserManajemen
+	var peserta models.User
 	if err := config.DB.First(&peserta, izin.PesertaID).Error; err != nil {
 		return
 	}
@@ -305,19 +305,36 @@ type PresensiRow struct {
 	Keterangan     string  `json:"keterangan"`
 	FotoMasuk      string  `json:"foto_masuk"`
 	FotoPulang     string  `json:"foto_pulang"`
-	ModeKehadiran  string  `json:"mode_kehadiran"`
-	Latitude       *string `json:"latitude"`
+	ModeKehadiran         string  `json:"mode_kehadiran"`
+	StatusVerifikasiMode  string  `json:"status_verifikasi_mode"`
+	AlasanDaruratMode     string  `json:"alasan_darurat_mode"`
+	DijadwalkanOlehMentor bool    `json:"dijadwalkan_oleh_mentor"`
+	Latitude              *string `json:"latitude"`
 	Longitude      *string `json:"longitude"`
 	JarakMeter     *int    `json:"jarak_meter"`
 	Sumber         string  `json:"sumber"`
 	MentorNama     string  `json:"mentor_nama"`
 	TotalRiwayat   int     `json:"total_riwayat"`
+	utils.TeamMeta
+}
+
+func applyTeamMetaToPresensiRows(rows []PresensiRow) {
+	if len(rows) == 0 {
+		return
+	}
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
+	for i := range rows {
+		if meta, ok := teamByUser[rows[i].PesertaID]; ok {
+			rows[i].TeamMeta = meta
+		}
+	}
 }
 
 const selectPresensiRow = `
 	pr.id, pr.peserta_id, pr.tanggal, pr.jam_masuk, pr.jam_pulang,
 	pr.status, pr.menit_terlambat, pr.dikunci,
 	pr.keterangan, pr.foto_masuk, pr.foto_pulang, pr.mode_kehadiran,
+	pr.status_verifikasi_mode, pr.alasan_darurat_mode, pr.dijadwalkan_oleh_mentor,
 	pr.latitude, pr.longitude, pr.jarak_meter, pr.sumber,
 	u.nama AS nama,
 	COALESCE(u.foto_profil, '') AS foto_profil,
@@ -341,13 +358,13 @@ func basePresensiQueryTanpaMode(c *gin.Context) *gorm.DB {
 
 func buildPresensiQuery(c *gin.Context, pakaiMode bool) *gorm.DB {
 	q := config.DB.Table("presensis pr").
-		Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
 		Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
 			SELECT p2.id FROM pendaftaran_magangs p2
-			WHERE p2.akun_peserta_id = pr.peserta_id
+			WHERE p2.user_id = pr.peserta_id
 			ORDER BY p2.id DESC LIMIT 1
 		))`).
-		Joins("LEFT JOIN user_manajemens m ON m.id = p.mentor_id")
+		Joins("LEFT JOIN users m ON m.id = p.mentor_id")
 
 	if s := strings.TrimSpace(c.Query("search")); s != "" {
 		key := "%" + s + "%"
@@ -380,6 +397,19 @@ func buildPresensiQuery(c *gin.Context, pakaiMode bool) *gorm.DB {
 	if raw := strings.TrimSpace(c.Query("mentor_id")); raw != "" {
 		q = q.Where("p.mentor_id = ?", raw)
 	}
+	if raw := strings.TrimSpace(c.Query("status_verifikasi_mode")); raw != "" {
+		var svList []string
+		for _, sv := range strings.Split(raw, ",") {
+			sv = strings.TrimSpace(sv)
+			switch sv {
+			case "terverifikasi", "menunggu", "ditolak":
+				svList = append(svList, sv)
+			}
+		}
+		if len(svList) > 0 {
+			q = q.Where("pr.status_verifikasi_mode IN ?", svList)
+		}
+	}
 
 	mode := c.Query("mode")
 	if pakaiMode && mode == "terbaru" {
@@ -388,12 +418,21 @@ func buildPresensiQuery(c *gin.Context, pakaiMode bool) *gorm.DB {
 			FROM presensis pr2
 			GROUP BY pr2.peserta_id
 		) mx ON mx.peserta_id = pr.peserta_id AND mx.max_tanggal = pr.tanggal`)
-	} else {
-		if dari := strings.TrimSpace(c.Query("tanggal_dari")); dari != "" {
-			q = q.Where("pr.tanggal >= ?", dari)
+		if c.Query("sertakan_alumni") != "1" {
+			hariIni := utils.TanggalHariIni()
+			q = q.Where("u.status_akun = 'aktif' AND u.status_magang != 'selesai'").
+				Where("p.id IS NULL OR p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?", hariIni)
 		}
-		if sampai := strings.TrimSpace(c.Query("tanggal_sampai")); sampai != "" {
-			q = q.Where("pr.tanggal <= ?", sampai)
+	} else {
+		if tgl := strings.TrimSpace(c.Query("tanggal")); tgl != "" {
+			q = q.Where("pr.tanggal = ?", tgl)
+		} else {
+			if dari := strings.TrimSpace(c.Query("tanggal_dari")); dari != "" {
+				q = q.Where("pr.tanggal >= ?", dari)
+			}
+			if sampai := strings.TrimSpace(c.Query("tanggal_sampai")); sampai != "" {
+				q = q.Where("pr.tanggal <= ?", sampai)
+			}
 		}
 	}
 
@@ -422,7 +461,11 @@ func GetAllPresensi(c *gin.Context) {
 	_ = services.PastikanHariTerkunci(config.DB)
 
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	limitStr := c.Query("limit")
+	if limitStr == "" {
+		limitStr = c.Query("per_page")
+	}
+	limit, _ := strconv.Atoi(limitStr)
 	if page < 1 {
 		page = 1
 	}
@@ -471,6 +514,8 @@ func GetAllPresensi(c *gin.Context) {
 		}
 	}
 
+	applyTeamMetaToPresensiRows(rows)
+
 	totalPage := int((total + int64(limit) - 1) / int64(limit))
 	utils.SuccessResponse(c, http.StatusOK, "Data presensi berhasil diambil", gin.H{
 		"data": rows,
@@ -490,13 +535,13 @@ func GetPresensi(c *gin.Context) {
 	id := c.Param("id")
 	var row PresensiRow
 	err := config.DB.Table("presensis pr").
-		Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
 		Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
 			SELECT p2.id FROM pendaftaran_magangs p2
-			WHERE p2.akun_peserta_id = pr.peserta_id
+			WHERE p2.user_id = pr.peserta_id
 			ORDER BY p2.id DESC LIMIT 1
 		))`).
-		Joins("LEFT JOIN user_manajemens m ON m.id = p.mentor_id").
+		Joins("LEFT JOIN users m ON m.id = p.mentor_id").
 		Where("pr.id = ?", id).
 		Select(selectPresensiRow).
 		Scan(&row).Error
@@ -504,6 +549,11 @@ func GetPresensi(c *gin.Context) {
 	if err != nil || row.ID == 0 {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data presensi tidak ditemukan")
 		return
+	}
+
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
+	if meta, ok := teamByUser[row.PesertaID]; ok {
+		row.TeamMeta = meta
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Detail presensi berhasil diambil", row)
@@ -524,13 +574,13 @@ func GetStatistikPresensi(c *gin.Context) {
 
 	buatQuery := func() *gorm.DB {
 		q := config.DB.Table("presensis pr").
-			Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+			Joins("JOIN users u ON u.id = pr.peserta_id").
 			Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
 				SELECT p2.id FROM pendaftaran_magangs p2
-				WHERE p2.akun_peserta_id = pr.peserta_id
+				WHERE p2.user_id = pr.peserta_id
 				ORDER BY p2.id DESC LIMIT 1
 			))`).
-			Joins("LEFT JOIN user_manajemens m ON m.id = p.mentor_id")
+			Joins("LEFT JOIN users m ON m.id = p.mentor_id")
 
 		if dari != "" {
 			q = q.Where("pr.tanggal >= ?", dari)
@@ -641,7 +691,7 @@ func GetOpsiFilterPresensi(c *gin.Context) {
 		Nama string `json:"nama"`
 	}
 	var mentor []OpsiMentor
-	config.DB.Table("user_manajemens").
+	config.DB.Table("users").
 		Select("id, nama").
 		Where("role = 'mentor' AND status_akun = 'aktif'").
 		Order("nama ASC").
@@ -669,7 +719,11 @@ func GetPresensiMentor(c *gin.Context) {
 	_ = services.PastikanHariTerkunci(config.DB)
 
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	limitStr := c.Query("limit")
+	if limitStr == "" {
+		limitStr = c.Query("per_page")
+	}
+	limit, _ := strconv.Atoi(limitStr)
 	if page < 1 {
 		page = 1
 	}
@@ -719,6 +773,8 @@ func GetPresensiMentor(c *gin.Context) {
 		}
 	}
 
+	applyTeamMetaToPresensiRows(rows)
+
 	totalPage := int((total + int64(limit) - 1) / int64(limit))
 	utils.SuccessResponse(c, http.StatusOK, "Data presensi bimbingan berhasil diambil", gin.H{
 		"data": rows,
@@ -751,10 +807,10 @@ func GetStatistikPresensiMentor(c *gin.Context) {
 
 	buatQuery := func() *gorm.DB {
 		q := config.DB.Table("presensis pr").
-			Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+			Joins("JOIN users u ON u.id = pr.peserta_id").
 			Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
 				SELECT p2.id FROM pendaftaran_magangs p2
-				WHERE p2.akun_peserta_id = pr.peserta_id
+				WHERE p2.user_id = pr.peserta_id
 				ORDER BY p2.id DESC LIMIT 1
 			))`).
 			Where("p.mentor_id = ?", mentorID)
@@ -799,14 +855,17 @@ func GetStatistikPresensiMentor(c *gin.Context) {
 	}
 
 	pesertaSemua, _ := utils.AmbilPesertaPresensi(config.DB)
+	hariIni := utils.TanggalHariIni()
 	var pesertaBimbingan []utils.PesertaPresensi
 	for _, p := range pesertaSemua {
 		if p.MentorID != nil && *p.MentorID == mentorID {
+			if p.TanggalSelesai != nil && *p.TanggalSelesai != "" && normalTanggal(*p.TanggalSelesai) < hariIni {
+				continue
+			}
 			pesertaBimbingan = append(pesertaBimbingan, p)
 		}
 	}
 
-	hariIni := utils.TanggalHariIni()
 	kal, errKal := utils.MuatKalenderKerja(config.DB)
 	hariKerja := false
 	alasanHari := ""
@@ -836,9 +895,23 @@ func GetStatistikPresensiMentor(c *gin.Context) {
 
 	var izinMenunggu int64
 	_ = config.DB.Table("pengajuan_izins pi").
-		Joins("JOIN pendaftaran_magangs p ON p.akun_peserta_id = pi.peserta_id").
-		Where("p.mentor_id = ? AND pi.status = 'menunggu'", mentorID).
+		Joins("JOIN users u ON u.id = pi.peserta_id").
+		Joins("LEFT JOIN pendaftaran_magangs p ON p.user_id = pi.peserta_id").
+		Where("p.mentor_id = ? AND pi.status = 'menunggu' AND u.status_akun = 'aktif' AND u.status_magang != 'selesai'", mentorID).
+		Where("p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?", hariIni).
 		Count(&izinMenunggu).Error
+
+	var modeMenunggu int64
+	_ = config.DB.Table("presensis pr").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
+		Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
+			SELECT p2.id FROM pendaftaran_magangs p2
+			WHERE p2.user_id = pr.peserta_id
+			ORDER BY p2.id DESC LIMIT 1
+		))`).
+		Where("p.mentor_id = ? AND pr.status_verifikasi_mode = 'menunggu' AND u.status_akun = 'aktif' AND u.status_magang != 'selesai'", mentorID).
+		Where("p.id IS NULL OR p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?", hariIni).
+		Count(&modeMenunggu).Error
 
 	utils.SuccessResponse(c, http.StatusOK, "Statistik presensi bimbingan berhasil diambil", gin.H{
 		"periode": gin.H{"dari": dari, "sampai": sampai},
@@ -858,14 +931,16 @@ func GetStatistikPresensiMentor(c *gin.Context) {
 		"alfa":          hasil["alfa"],
 		"total_peserta": len(pesertaBimbingan),
 		"izin_menunggu": izinMenunggu,
+		"mode_menunggu": modeMenunggu,
 	})
 }
 
 type updatePresensiInput struct {
-	Status     *string `json:"status"`
-	JamMasuk   *string `json:"jam_masuk"`
-	JamPulang  *string `json:"jam_pulang"`
-	Keterangan *string `json:"keterangan"`
+	Status        *string `json:"status"`
+	ModeKehadiran *string `json:"mode_kehadiran"`
+	JamMasuk      *string `json:"jam_masuk"`
+	JamPulang     *string `json:"jam_pulang"`
+	Keterangan    *string `json:"keterangan"`
 }
 
 // [ROLE: MENTOR]
@@ -923,6 +998,16 @@ func UpdatePresensiMentor(c *gin.Context) {
 	if input.Keterangan != nil {
 		presensi.Keterangan = strings.TrimSpace(*input.Keterangan)
 	}
+	if input.ModeKehadiran != nil {
+		modeVal := strings.ToLower(strings.TrimSpace(*input.ModeKehadiran))
+		if modeVal != "" {
+			if modeVal != "wfo" && modeVal != "wfh" && modeVal != "dinas_luar" {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Mode kehadiran tidak dikenali")
+				return
+			}
+			presensi.ModeKehadiran = modeVal
+		}
+	}
 
 	// Hitung ulang keterlambatan bila status kehadiran & jam masuk tersedia
 	if presensi.Status == "hadir" || presensi.Status == "terlambat" {
@@ -941,6 +1026,7 @@ func UpdatePresensiMentor(c *gin.Context) {
 		presensi.MenitTerlambat = 0
 	}
 
+	presensi.StatusVerifikasiMode = "terverifikasi"
 	presensi.Sumber = "mentor"
 	presensi.DicatatOlehID = &mentorID
 
@@ -970,6 +1056,7 @@ type PengajuanIzinRow struct {
 	Status         string `json:"status"`
 	CatatanMentor  string `json:"catatan_mentor"`
 	CreatedAt      string `json:"created_at"`
+	utils.TeamMeta
 }
 
 // [ROLE: MENTOR]
@@ -983,8 +1070,8 @@ func GetPengajuanIzinMentor(c *gin.Context) {
 
 	buildQuery := func() *gorm.DB {
 		q := config.DB.Table("pengajuan_izins pi").
-			Joins("JOIN user_manajemens u ON u.id = pi.peserta_id").
-			Joins("LEFT JOIN pendaftaran_magangs p ON p.akun_peserta_id = pi.peserta_id").
+			Joins("JOIN users u ON u.id = pi.peserta_id").
+			Joins("LEFT JOIN pendaftaran_magangs p ON p.user_id = pi.peserta_id").
 			Where("p.mentor_id = ?", mentorID)
 
 		if v := strings.TrimSpace(c.Query("status")); v != "" {
@@ -1033,6 +1120,13 @@ func GetPengajuanIzinMentor(c *gin.Context) {
 	if err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal mengambil pengajuan izin")
 		return
+	}
+
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
+	for i := range rows {
+		if meta, ok := teamByUser[rows[i].PesertaID]; ok {
+			rows[i].TeamMeta = meta
+		}
 	}
 
 	totalPage := int((total + int64(limit) - 1) / int64(limit))
@@ -1173,30 +1267,48 @@ func GetHitunganAntreanMentor(c *gin.Context) {
 		return
 	}
 
+	hariIni := utils.TanggalHariIni()
+
 	var izinMenunggu int64
 	config.DB.Table("pengajuan_izins pi").
-		Joins("JOIN user_manajemens u ON u.id = pi.peserta_id").
-		Joins("LEFT JOIN pendaftaran_magangs p ON p.akun_peserta_id = pi.peserta_id").
-		Where("p.mentor_id = ? AND pi.status = ?", mentorID, "menunggu").
+		Joins("JOIN users u ON u.id = pi.peserta_id").
+		Joins("LEFT JOIN pendaftaran_magangs p ON p.user_id = pi.peserta_id").
+		Where("p.mentor_id = ? AND pi.status = ? AND u.status_akun = 'aktif' AND u.status_magang != 'selesai'", mentorID, "menunggu").
+		Where("p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?", hariIni).
 		Count(&izinMenunggu)
 
 	var tugasMenunggu int64
 	config.DB.Table("pengumpulan_tugas pt").
+		Joins("JOIN users u ON u.id = pt.peserta_id").
 		Joins("JOIN tugas_magangs tm ON tm.id = pt.tugas_id").
-		Where("(tm.mentor_id = ? OR pt.peserta_id IN (SELECT akun_peserta_id FROM pendaftaran_magangs WHERE mentor_id = ? AND status_pendaftaran = 'diterima')) AND pt.status = ?", mentorID, mentorID, "menunggu").
+		Where("(tm.mentor_id = ? OR pt.peserta_id IN (SELECT user_id FROM pendaftaran_magangs WHERE mentor_id = ? AND status_pendaftaran = 'diterima')) AND pt.status = ? AND u.status_akun = 'aktif' AND u.status_magang != 'selesai'", mentorID, mentorID, "menunggu").
 		Count(&tugasMenunggu)
 
 	var laporanMenunggu int64
 	config.DB.Table("pendaftaran_magangs p").
-		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.akun_peserta_id").
-		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima' AND p.file_laporan_akhir != '' AND (pn.laporan_akhir_disetujui IS NULL OR pn.laporan_akhir_disetujui = false)", mentorID).
+		Joins("JOIN users u ON u.id = p.user_id").
+		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.user_id").
+		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima' AND u.status_akun = 'aktif' AND u.status_magang != 'selesai' AND (p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?) AND p.file_laporan_akhir != '' AND (pn.laporan_akhir_disetujui IS NULL OR pn.laporan_akhir_disetujui = false)", mentorID, hariIni).
 		Count(&laporanMenunggu)
 
 	var penilaianTertunda int64
 	config.DB.Table("pendaftaran_magangs p").
-		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.akun_peserta_id").
-		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima' AND (pn.status_penilaian IS NULL OR pn.status_penilaian != 'final')", mentorID).
+		Joins("JOIN users u ON u.id = p.user_id").
+		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.user_id").
+		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima' AND u.status_akun = 'aktif' AND (pn.status_penilaian IS NULL OR pn.status_penilaian != 'final')", mentorID).
 		Count(&penilaianTertunda)
+
+	var modeMenunggu int64
+	config.DB.Table("presensis pr").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
+		Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
+			SELECT p2.id FROM pendaftaran_magangs p2
+			WHERE p2.user_id = pr.peserta_id
+			ORDER BY p2.id DESC LIMIT 1
+		))`).
+		Where("p.mentor_id = ? AND pr.status_verifikasi_mode = 'menunggu' AND u.status_akun = 'aktif' AND u.status_magang != 'selesai'", mentorID).
+		Where("p.id IS NULL OR p.tanggal_selesai IS NULL OR DATE(p.tanggal_selesai) >= ?", hariIni).
+		Count(&modeMenunggu)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1205,6 +1317,7 @@ func GetHitunganAntreanMentor(c *gin.Context) {
 			"tugas":         tugasMenunggu,
 			"laporan_akhir": laporanMenunggu,
 			"penilaian":     penilaianTertunda,
+			"mode_menunggu": modeMenunggu,
 		},
 	})
 }
@@ -1220,8 +1333,8 @@ func GetStatistikPengajuanIzinMentor(c *gin.Context) {
 
 	baseQ := func() *gorm.DB {
 		return config.DB.Table("pengajuan_izins pi").
-			Joins("JOIN user_manajemens u ON u.id = pi.peserta_id").
-			Joins("LEFT JOIN pendaftaran_magangs p ON p.akun_peserta_id = pi.peserta_id").
+			Joins("JOIN users u ON u.id = pi.peserta_id").
+			Joins("LEFT JOIN pendaftaran_magangs p ON p.user_id = pi.peserta_id").
 			Where("p.mentor_id = ?", mentorID)
 	}
 
@@ -1316,17 +1429,29 @@ func GetStatusPresensiHariIni(c *gin.Context) {
 
 	pendaftaran := pendaftaranAktifPeserta(pesertaID)
 	belumMulaiMagang := false
+	sudahSelesaiMagang := false
 	tanggalMulaiMagang := ""
-	if pendaftaran != nil && pendaftaran.TanggalMulai != "" {
-		tanggalMulaiMagang = pendaftaran.TanggalMulai
-		if tanggal < pendaftaran.TanggalMulai {
-			belumMulaiMagang = true
+	tanggalSelesaiMagang := ""
+	if pendaftaran != nil {
+		if pendaftaran.TanggalMulai != "" {
+			tanggalMulaiMagang = normalTanggal(pendaftaran.TanggalMulai)
+			if tanggal < tanggalMulaiMagang {
+				belumMulaiMagang = true
+			}
+		}
+		if pendaftaran.TanggalSelesai != "" {
+			tanggalSelesaiMagang = normalTanggal(pendaftaran.TanggalSelesai)
+			if tanggal > tanggalSelesaiMagang {
+				sudahSelesaiMagang = true
+			}
 		}
 	}
 
 	statusStr := "belum_absen"
 	if belumMulaiMagang {
 		statusStr = "belum_mulai"
+	} else if sudahSelesaiMagang {
+		statusStr = "selesai"
 	} else if !info.HariKerja {
 		statusStr = "libur"
 	} else if izinHariIni != nil {
@@ -1359,14 +1484,14 @@ func GetStatusPresensiHariIni(c *gin.Context) {
 		belumWaktunyaMasuk = true
 	}
 
-	bisaAbsenMasuk := !belumMulaiMagang && info.HariKerja && izinHariIni == nil && !sudahMasuk && !belumWaktunyaMasuk
+	bisaAbsenMasuk := !belumMulaiMagang && !sudahSelesaiMagang && info.HariKerja && izinHariIni == nil && !sudahMasuk && !belumWaktunyaMasuk
 
 	belumWaktunyaPulang := false
 	if info.HariKerja && info.JamKerja.JamPulang != "" && jamSekarang < info.JamKerja.JamPulang {
 		belumWaktunyaPulang = true
 	}
 
-	bisaAbsenPulang := !belumMulaiMagang && info.HariKerja && izinHariIni == nil && sudahMasuk && !sudahPulang && !belumWaktunyaPulang
+	bisaAbsenPulang := !belumMulaiMagang && !sudahSelesaiMagang && info.HariKerja && izinHariIni == nil && sudahMasuk && !sudahPulang && !belumWaktunyaPulang
 
 	var jamMasukVal *string = nil
 	var jamPulangVal *string = nil
@@ -1380,20 +1505,38 @@ func GetStatusPresensiHariIni(c *gin.Context) {
 		keteranganLogbookVal = presensi.Keterangan
 	}
 
+	jadwalHariIni, terjadwalHariIni := cariJadwalModePeserta(pesertaID, tanggal)
+	modeHariIni := "wfo"
+	catatanJadwalHariIni := ""
+	if terjadwalHariIni && jadwalHariIni != nil {
+		modeHariIni = jadwalHariIni.ModeKehadiran
+		catatanJadwalHariIni = jadwalHariIni.Catatan
+	}
+	jadwalMendatang := ambilJadwalModeMendatangPeserta(pesertaID, kal, pendaftaran)
+
 	respons := gin.H{
-		"tanggal":              tanggal,
-		"hari":                 info.Hari,
-		"hari_kerja":           info.HariKerja,
-		"alasan":               info.Alasan,
-		"jam_sekarang":         jamSekarang,
-		"belum_mulai_magang":   belumMulaiMagang,
-		"tanggal_mulai_magang": tanggalMulaiMagang,
+		"tanggal":                tanggal,
+		"hari":                   info.Hari,
+		"hari_kerja":             info.HariKerja,
+		"alasan":                 info.Alasan,
+		"jam_sekarang":           jamSekarang,
+		"belum_mulai_magang":     belumMulaiMagang,
+		"sudah_selesai_magang":   sudahSelesaiMagang,
+		"tanggal_mulai_magang":   tanggalMulaiMagang,
+		"tanggal_selesai_magang": tanggalSelesaiMagang,
 		"jam_kerja": gin.H{
 			"jam_masuk_buka":      jamMasukBuka,
 			"jam_masuk":           info.JamKerja.JamMasuk,
 			"jam_pulang":          info.JamKerja.JamPulang,
 			"toleransi_terlambat": info.JamKerja.ToleransiTerlambat,
 		},
+		"jadwal_mode_hari_ini": gin.H{
+			"terjadwal":      terjadwalHariIni,
+			"terkunci":       terjadwalHariIni,
+			"mode_kehadiran": modeHariIni,
+			"catatan":        catatanJadwalHariIni,
+		},
+		"jadwal_mode_mendatang": jadwalMendatang,
 		"status":                statusStr,
 		"sudah_masuk":           sudahMasuk,
 		"sudah_pulang":          sudahPulang,
@@ -1443,9 +1586,21 @@ func PresensiMasuk(c *gin.Context) {
 
 	tanggal := utils.TanggalHariIni()
 
-	if p := pendaftaranAktifPeserta(pesertaID); p != nil && p.TanggalMulai != "" && tanggal < p.TanggalMulai {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Periode magang Anda belum dimulai. Presensi masuk baru dapat dilakukan mulai tanggal "+p.TanggalMulai+".")
-		return
+	if p := pendaftaranAktifPeserta(pesertaID); p != nil {
+		if p.TanggalMulai != "" {
+			mulai := normalTanggal(p.TanggalMulai)
+			if tanggal < mulai {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Periode magang Anda belum dimulai. Presensi masuk baru dapat dilakukan mulai tanggal "+mulai+".")
+				return
+			}
+		}
+		if p.TanggalSelesai != "" {
+			selesai := normalTanggal(p.TanggalSelesai)
+			if tanggal > selesai {
+				utils.ErrorResponse(c, http.StatusBadRequest, "Periode magang Anda telah berakhir pada tanggal "+selesai+". Presensi tidak dapat dilakukan lagi.")
+				return
+			}
+		}
 	}
 
 	kal, err := utils.MuatKalenderKerja(config.DB)
@@ -1492,6 +1647,64 @@ func PresensiMasuk(c *gin.Context) {
 		return
 	}
 
+	// Tentukan mode kehadiran berdasarkan jadwal mentor atau fallback darurat
+	jadwalHariIni, terjadwalMentor := cariJadwalModePeserta(pesertaID, tanggal)
+	modeDiminta := strings.ToLower(strings.TrimSpace(c.PostForm("mode_kehadiran")))
+	modeKehadiran := "wfo"
+	statusVerifikasiMode := "terverifikasi"
+	alasanDarurat := ""
+
+	if terjadwalMentor && jadwalHariIni != nil {
+		if modeDiminta != "" && modeDiminta != jadwalHariIni.ModeKehadiran {
+			utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Mode kehadiran hari ini telah ditetapkan oleh mentor menjadi %s dan tidak dapat diubah.", labelModeKehadiranID(jadwalHariIni.ModeKehadiran)))
+			return
+		}
+		modeKehadiran = jadwalHariIni.ModeKehadiran
+	} else {
+		switch modeDiminta {
+		case "wfh", "dinas_luar":
+			modeKehadiran = modeDiminta
+			alasanDarurat = strings.TrimSpace(c.PostForm("alasan_darurat_mode"))
+			if alasanDarurat == "" {
+				bersih := strings.TrimSpace(c.PostForm("keterangan"))
+				for _, prefix := range []string{"[WFH]", "[DINAS LUAR]", "[WFO]"} {
+					bersih = strings.TrimSpace(strings.TrimPrefix(bersih, prefix))
+				}
+				if bersih != "" && bersih != "Tugas Mandiri / Remote" && bersih != "Kegiatan Lapangan / Luar Kantor" {
+					alasanDarurat = bersih
+				}
+			}
+			if len([]rune(alasanDarurat)) < 5 {
+				utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Pengajuan %s darurat di luar jadwal mentor wajib disertai alasan minimal 5 karakter.", labelModeKehadiranID(modeKehadiran)))
+				return
+			}
+			statusVerifikasiMode = "menunggu"
+		case "", "wfo":
+			modeKehadiran = "wfo"
+		default:
+			utils.ErrorResponse(c, http.StatusBadRequest, "Mode kehadiran tidak dikenali (pilih wfo, wfh, atau dinas_luar)")
+			return
+		}
+	}
+
+	// Validasi koordinat GPS & radius kantor (wajib <= 100m untuk mode WFO di server)
+	latStr := strings.TrimSpace(c.PostForm("latitude"))
+	lngStr := strings.TrimSpace(c.PostForm("longitude"))
+	latVal, lngVal, coordValid := parseKoordinatValid(latStr, lngStr)
+
+	var jarakServerPtr *int
+	if coordValid {
+		jarakServer := hitungJarakMeterGPS(latVal, lngVal, diskominfoLat, diskominfoLng)
+		jarakServerPtr = &jarakServer
+		if modeKehadiran == "wfo" && jarakServer > radiusToleransiMeter {
+			utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Lokasi GPS Anda berada ±%d meter dari kantor Diskominfo (batas maksimal WFO adalah %d meter). Pastikan Anda berada di area kantor Diskominfo.", jarakServer, radiusToleransiMeter))
+			return
+		}
+	} else if modeKehadiran == "wfo" {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Koordinat GPS aktif wajib dikirim untuk memvalidasi lokasi presensi WFO di area kantor Diskominfo.")
+		return
+	}
+
 	fileFoto, errFile := validateUploadedFile(c, "foto", false, imageExtensions, imageMimeTypes, imageLabel)
 	if errFile != nil {
 		utils.ErrorResponse(c, http.StatusBadRequest, errFile.Error())
@@ -1518,20 +1731,16 @@ func PresensiMasuk(c *gin.Context) {
 	presensi.Keterangan = keterangan
 	presensi.Sumber = "peserta"
 	presensi.DicatatOlehID = &pesertaID
-
-	modeKehadiran := strings.ToLower(strings.TrimSpace(c.PostForm("mode_kehadiran")))
-	if modeKehadiran != "wfh" && modeKehadiran != "dinas_luar" {
-		modeKehadiran = "wfo"
-	}
 	presensi.ModeKehadiran = modeKehadiran
+	presensi.StatusVerifikasiMode = statusVerifikasiMode
+	presensi.AlasanDaruratMode = alasanDarurat
+	presensi.DijadwalkanOlehMentor = terjadwalMentor
 
-	if lat := strings.TrimSpace(c.PostForm("latitude")); lat != "" {
-		presensi.Latitude = &lat
-	}
-	if lng := strings.TrimSpace(c.PostForm("longitude")); lng != "" {
-		presensi.Longitude = &lng
-	}
-	if jarakStr := strings.TrimSpace(c.PostForm("jarak_meter")); jarakStr != "" {
+	if coordValid {
+		presensi.Latitude = &latStr
+		presensi.Longitude = &lngStr
+		presensi.JarakMeter = jarakServerPtr
+	} else if jarakStr := strings.TrimSpace(c.PostForm("jarak_meter")); jarakStr != "" {
 		if j, err := strconv.Atoi(jarakStr); err == nil {
 			presensi.JarakMeter = &j
 		}
@@ -1542,10 +1751,9 @@ func PresensiMasuk(c *gin.Context) {
 		fotoMasukLama = presensi.FotoMasuk
 		presensi.FotoMasuk = pathFoto
 	}
-	if presensi.PendaftaranID == nil {
-		if pd := pendaftaranAktifPeserta(pesertaID); pd != nil {
-			presensi.PendaftaranID = &pd.ID
-		}
+	pdAktif := pendaftaranAktifPeserta(pesertaID)
+	if presensi.PendaftaranID == nil && pdAktif != nil {
+		presensi.PendaftaranID = &pdAktif.ID
 	}
 
 	if sudahAda {
@@ -1561,6 +1769,29 @@ func PresensiMasuk(c *gin.Context) {
 
 	gantiFile(fotoMasukLama, pathFoto)
 
+	// Jika peserta mengajukan WFH/Dinas Luar darurat tanpa jadwal mentor, beritahu mentor untuk memverifikasi
+	if presensi.StatusVerifikasiMode == "menunggu" && pdAktif != nil && pdAktif.MentorID != nil && *pdAktif.MentorID > 0 {
+		var uPeserta models.User
+		_ = config.DB.Select("nama").First(&uPeserta, pesertaID).Error
+		namaPeserta := uPeserta.Nama
+		if namaPeserta == "" {
+			namaPeserta = "Peserta Bimbingan"
+		}
+		mentorTarget := *pdAktif.MentorID
+		labelMode := labelModeKehadiranID(presensi.ModeKehadiran)
+		services.KirimNotifikasi(services.NotifikasiInput{
+			TargetRole:   "mentor",
+			TargetUserID: &mentorTarget,
+			Tipe:         "presensi_masuk",
+			Prioritas:    "tinggi",
+			Judul:        fmt.Sprintf("Verifikasi %s Darurat: %s", labelMode, namaPeserta),
+			Pesan:        fmt.Sprintf("%s mengajukan presensi %s di luar jadwal dengan alasan: %s", namaPeserta, labelMode, presensi.AlasanDaruratMode),
+			RefTabel:     "presensis",
+			RefID:        &presensi.ID,
+			UrlTujuan:    "/mentor/presensi",
+		})
+	}
+
 	// Otomatis tandai notifikasi pengingat masuk & peringatan belum presensi hari ini sebagai sudah dibaca
 	now := time.Now()
 	config.DB.Model(&models.Notifikasi{}).
@@ -1570,6 +1801,9 @@ func PresensiMasuk(c *gin.Context) {
 	pesan := "Presensi masuk berhasil dicatat tepat waktu. Selamat beraktivitas!"
 	if hasil.Status == "terlambat" {
 		pesan = fmt.Sprintf("Presensi masuk tercatat terlambat %s.", formatDurasiKeterlambatan(hasil.MenitTerlambat))
+	}
+	if presensi.StatusVerifikasiMode == "menunggu" {
+		pesan += fmt.Sprintf(" Pengajuan %s darurat Anda kini menunggu verifikasi mentor.", labelModeKehadiranID(presensi.ModeKehadiran))
 	}
 	utils.SuccessResponse(c, http.StatusOK, pesan, presensi)
 }
@@ -1821,12 +2055,14 @@ func BuatPengajuanIzin(c *gin.Context) {
 	}
 
 	if p := pendaftaranAktifPeserta(pesertaID); p != nil {
-		if p.TanggalMulai != "" && mulai < p.TanggalMulai {
-			utils.ErrorResponse(c, http.StatusBadRequest, "Tanggal pengajuan izin tidak boleh mendahului tanggal mulai magang Anda ("+p.TanggalMulai+").")
+		mulaiMagang := normalTanggal(p.TanggalMulai)
+		selesaiMagang := normalTanggal(p.TanggalSelesai)
+		if mulaiMagang != "" && mulai < mulaiMagang {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Tanggal pengajuan izin tidak boleh mendahului tanggal mulai magang Anda ("+mulaiMagang+").")
 			return
 		}
-		if p.TanggalSelesai != "" && selesai > p.TanggalSelesai {
-			utils.ErrorResponse(c, http.StatusBadRequest, "Tanggal pengajuan izin tidak boleh melampaui tanggal selesai magang Anda ("+p.TanggalSelesai+").")
+		if selesaiMagang != "" && selesai > selesaiMagang {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Tanggal pengajuan izin tidak boleh melampaui tanggal selesai magang Anda ("+selesaiMagang+").")
 			return
 		}
 	}
@@ -1841,12 +2077,29 @@ func BuatPengajuanIzin(c *gin.Context) {
 		return
 	}
 
-	wajibBukti := jenis == "sakit"
+	// Hitung rentang hari kalender pengajuan
+	durasiHari := 0
+	if tMulai, errM := time.Parse("2006-01-02", mulai); errM == nil {
+		if tSelesai, errS := time.Parse("2006-01-02", selesai); errS == nil {
+			durasiHari = int(tSelesai.Sub(tMulai).Hours()/24) + 1
+		}
+	}
+
+	// Baik izin resmi maupun surat sakit wajib melampirkan berkas bukti dokumen
+	wajibBukti := true
 	extBukti := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".pdf": true}
 	mimeBukti := map[string]bool{"image/jpeg": true, "image/png": true, "application/pdf": true}
 	fileBukti, errFile := validateUploadedFile(c, "file_bukti", wajibBukti, extBukti, mimeBukti, "JPG, JPEG, PNG, atau PDF")
 	if errFile != nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, errFile.Error())
+		if jenis == "sakit" && durasiHari > 3 {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Izin sakit lebih dari 3 hari wajib melampirkan foto/scan Surat Keterangan Dokter resmi (JPG, JPEG, PNG, atau PDF)")
+			return
+		}
+		if jenis == "sakit" {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Pengajuan izin sakit wajib melampirkan berkas surat izin sakit (JPG, JPEG, PNG, atau PDF)")
+			return
+		}
+		utils.ErrorResponse(c, http.StatusBadRequest, "Pengajuan izin resmi wajib melampirkan berkas dokumen bukti lampiran (JPG, JPEG, PNG, atau PDF)")
 		return
 	}
 	pathBukti, errSave := simpanFotoPresensi(c, fileBukti, "bukti-izin")
@@ -1934,7 +2187,7 @@ func GetLogbookPeserta(c *gin.Context) {
 		return
 	}
 
-	var user models.UserManajemen
+	var user models.User
 	if err := config.DB.First(&user, pesertaID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data peserta tidak ditemukan")
 		return
@@ -1942,13 +2195,13 @@ func GetLogbookPeserta(c *gin.Context) {
 
 	var pendaftaran models.PendaftaranMagang
 	hasPendaftaran := config.DB.
-		Where("akun_peserta_id = ?", pesertaID).
+		Where("user_id = ?", pesertaID).
 		Order("id desc").
 		First(&pendaftaran).Error == nil
 
 	var mentorData gin.H = nil
 	if hasPendaftaran && pendaftaran.MentorID != nil {
-		var mentor models.UserManajemen
+		var mentor models.User
 		if config.DB.First(&mentor, *pendaftaran.MentorID).Error == nil {
 			mentorData = gin.H{
 				"id":          mentor.ID,
@@ -2008,8 +2261,8 @@ func GetLogbookPeserta(c *gin.Context) {
 			"institusi":       coalesceString(pendaftaran.AsalKampus, pendaftaran.AsalSekolah),
 			"jurusan":         coalesceString(pendaftaran.ProgramStudi, pendaftaran.JurusanSekolah),
 			"nim":             coalesceString(pendaftaran.NpmNim, pendaftaran.Nisn),
-			"tanggal_mulai":   pendaftaran.TanggalMulai,
-			"tanggal_selesai": pendaftaran.TanggalSelesai,
+			"tanggal_mulai":   normalTanggal(pendaftaran.TanggalMulai),
+			"tanggal_selesai": normalTanggal(pendaftaran.TanggalSelesai),
 		},
 		"mentor": mentorData,
 		"instansi": gin.H{
@@ -2416,6 +2669,7 @@ type RekapPeserta struct {
 	TotalMenitTerlambat int     `json:"total_menit_terlambat"`
 	HariKerja           int     `json:"hari_kerja"`
 	PersentaseKehadiran float64 `json:"persentase_kehadiran"`
+	utils.TeamMeta
 }
 
 // rentangBulan mengubah "YYYY-MM" menjadi tanggal awal & akhir bulan.
@@ -2513,6 +2767,7 @@ func GetRekapPresensi(c *gin.Context) {
 		}
 	}
 	search := strings.ToLower(strings.TrimSpace(c.Query("search")))
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
 
 	data := make([]RekapPeserta, 0, len(peserta))
 	totalPersen := 0.0
@@ -2526,11 +2781,26 @@ func GetRekapPresensi(c *gin.Context) {
 		if len(filterKategori) > 0 && !filterKategori[p.Kategori] {
 			continue
 		}
-		if search != "" &&
-			!strings.Contains(strings.ToLower(p.Nama), search) &&
-			!strings.Contains(strings.ToLower(p.Institusi), search) &&
-			!strings.Contains(strings.ToLower(p.Bidang), search) {
-			continue
+		meta, hasTeam := teamByUser[p.PesertaID]
+		if search != "" {
+			matched := strings.Contains(strings.ToLower(p.Nama), search) ||
+				strings.Contains(strings.ToLower(p.Institusi), search) ||
+				strings.Contains(strings.ToLower(p.Bidang), search)
+			if !matched && hasTeam {
+				if strings.Contains(strings.ToLower(meta.KodeTim), search) {
+					matched = true
+				} else {
+					for _, peer := range meta.RekanTim {
+						if strings.Contains(strings.ToLower(peer.Nama), search) {
+							matched = true
+							break
+						}
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
 		}
 
 		// Hari kerja efektif peserta ini (dibatasi periode magangnya)
@@ -2579,6 +2849,7 @@ func GetRekapPresensi(c *gin.Context) {
 			Alfa:                a.Alfa,
 			TotalMenitTerlambat: a.TotalMenitTerlambat,
 			HariKerja:           wajib,
+			TeamMeta:            meta,
 		}
 		if wajib > 0 {
 			hadirEfektif := a.Hadir + a.Terlambat
@@ -2636,18 +2907,20 @@ func GetRekapPeserta(c *gin.Context) {
 	var periodeMagang struct {
 		TanggalMulai   *string
 		TanggalSelesai *string
+		DiterimaPada   *time.Time
 	}
 	config.DB.Table("pendaftaran_magangs").
-		Select("tanggal_mulai, tanggal_selesai").
-		Where("akun_peserta_id = ?", pesertaID).
+		Select("tanggal_mulai, tanggal_selesai, diterima_pada").
+		Where("user_id = ?", pesertaID).
 		Order("id DESC").
 		Limit(1).
 		Scan(&periodeMagang)
 
-	mulaiMagang, selesaiMagang := "", ""
+	mulaiRaw, selesaiMagang := "", ""
 	if periodeMagang.TanggalMulai != nil {
-		mulaiMagang = normalTanggal(*periodeMagang.TanggalMulai)
+		mulaiRaw = normalTanggal(*periodeMagang.TanggalMulai)
 	}
+	mulaiMagang := utils.TanggalEfektifMulai(mulaiRaw, periodeMagang.DiterimaPada)
 	if periodeMagang.TanggalSelesai != nil {
 		selesaiMagang = normalTanggal(*periodeMagang.TanggalSelesai)
 	}
@@ -2681,13 +2954,13 @@ func GetRekapPeserta(c *gin.Context) {
 
 	var rows []PresensiRow
 	config.DB.Table("presensis pr").
-		Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
 		Joins(`LEFT JOIN pendaftaran_magangs p ON p.id = COALESCE(pr.pendaftaran_id, (
 			SELECT p2.id FROM pendaftaran_magangs p2
-			WHERE p2.akun_peserta_id = pr.peserta_id
+			WHERE p2.user_id = pr.peserta_id
 			ORDER BY p2.id DESC LIMIT 1
 		))`).
-		Joins("LEFT JOIN user_manajemens m ON m.id = p.mentor_id").
+		Joins("LEFT JOIN users m ON m.id = p.mentor_id").
 		Select(selectPresensiRow).
 		Where("pr.peserta_id = ? AND pr.tanggal >= ? AND pr.tanggal <= ?", pesertaID, dari, sampai).
 		Order("pr.tanggal asc").
@@ -2760,7 +3033,7 @@ func GetMatriksPresensi(c *gin.Context) {
 	dari, sampai, bulanNormal := rentangBulan(c.Query("bulan"))
 
 	q := config.DB.Table("presensis pr").
-		Joins("JOIN user_manajemens u ON u.id = pr.peserta_id").
+		Joins("JOIN users u ON u.id = pr.peserta_id").
 		Joins("LEFT JOIN pendaftaran_magangs p ON p.id = pr.pendaftaran_id").
 		Where("pr.tanggal >= ? AND pr.tanggal <= ?", dari, sampai)
 

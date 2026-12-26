@@ -6,10 +6,10 @@ import "time"
 // yang diinput oleh mentor dan dikalkulasi secara otomatis oleh sistem.
 type PenilaianMagang struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	PesertaID uint           `gorm:"index;uniqueIndex:idx_peserta_penilaian" json:"peserta_id"`
-	Peserta   *UserManajemen `gorm:"foreignKey:PesertaID;constraint:OnDelete:CASCADE" json:"peserta,omitempty"`
-	MentorID  uint           `gorm:"index" json:"mentor_id"`
-	Mentor    *UserManajemen `gorm:"foreignKey:MentorID;constraint:OnDelete:SET NULL" json:"mentor,omitempty"`
+	PesertaID uint  `gorm:"index;uniqueIndex:idx_peserta_penilaian" json:"peserta_id"`
+	Peserta   *User `gorm:"foreignKey:PesertaID;constraint:OnDelete:CASCADE" json:"peserta,omitempty"`
+	MentorID  uint  `gorm:"index" json:"mentor_id"`
+	Mentor    *User `gorm:"foreignKey:MentorID;constraint:OnDelete:SET NULL" json:"mentor,omitempty"`
 
 	// Nilai rata-rata per pilar kompetensi (0 - 100)
 	NilaiProfesional   float64 `gorm:"type:decimal(5,2);default:0.00" json:"nilai_profesional"`

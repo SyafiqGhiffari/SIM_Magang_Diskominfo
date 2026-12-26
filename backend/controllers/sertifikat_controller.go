@@ -35,7 +35,7 @@ import (
 // GetAllSertifikat mengambil daftar seluruh peserta magang aktif beserta status penerbitan sertifikat, pendaftaran, dan status penilaian final dari mentor.
 // Endpoint: GET /api/manajemen/admin/sertifikat
 func GetAllSertifikat(c *gin.Context) {
-	var users []models.UserManajemen
+	var users []models.User
 	// Hanya peserta aktif yang ditampilkan pada kelola sertifikat
 	if err := config.DB.Where("role = ? AND status_akun = ?", "peserta", "aktif").Order("created_at desc").Find(&users).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal mengambil data peserta")
@@ -44,11 +44,11 @@ func GetAllSertifikat(c *gin.Context) {
 
 	// Peta pendaftaran per akun peserta
 	var pendaftaranList []models.PendaftaranMagang
-	config.DB.Where("akun_peserta_id IS NOT NULL").Find(&pendaftaranList)
+	config.DB.Where("status_pendaftaran = 'diterima'").Find(&pendaftaranList)
 	pendaftaranByAkun := map[uint]models.PendaftaranMagang{}
 	for _, p := range pendaftaranList {
-		if p.AkunPesertaID != nil {
-			pendaftaranByAkun[*p.AkunPesertaID] = p
+		if uid := p.GetUserID(); uid > 0 {
+			pendaftaranByAkun[uid] = p
 		}
 	}
 
@@ -80,8 +80,10 @@ func GetAllSertifikat(c *gin.Context) {
 		Sertifikat     *models.Sertifikat        `json:"sertifikat"`
 		Penilaian      *models.PenilaianMagang   `json:"penilaian"`
 		SiapTerbit     bool                      `json:"siap_terbit"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	result := make([]Resp, 0, len(users))
 	for _, u := range users {
 		r := Resp{AkunPesertaID: u.ID, Nama: u.Nama, FotoProfil: u.FotoProfil}
@@ -96,6 +98,13 @@ func GetAllSertifikat(c *gin.Context) {
 			} else {
 				r.Institusi = p.AsalSekolah
 			}
+			if meta, ok := teamByPendaftaran[p.ID]; ok {
+				r.TeamMeta = meta
+			} else if meta, ok := teamByUser[u.ID]; ok {
+				r.TeamMeta = meta
+			}
+		} else if meta, ok := teamByUser[u.ID]; ok {
+			r.TeamMeta = meta
 		}
 		if s, ok := sertifikatByAkun[u.ID]; ok {
 			sCopy := s
@@ -139,7 +148,7 @@ func CreateSertifikat(c *gin.Context) {
 		return
 	}
 
-	var user models.UserManajemen
+	var user models.User
 	if err := config.DB.First(&user, input.AkunPesertaID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Akun peserta tidak ditemukan")
 		return
@@ -150,7 +159,7 @@ func CreateSertifikat(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ?", user.ID).First(&pendaftaran).Error; err != nil {
+	if err := config.DB.Where("user_id = ?", user.ID).Order("id desc").First(&pendaftaran).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran peserta tidak ditemukan")
 		return
 	}
@@ -416,9 +425,9 @@ func UploadFilePengaturanSertifikat(c *gin.Context) {
 		return
 	}
 
-	const maxSize = 10 << 20 // 10MB
+	const maxSize = 2 << 20 // 2 MB
 	if file.Size > maxSize {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 10MB")
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 
@@ -530,7 +539,7 @@ func GetSertifikatPesertaSaya(c *gin.Context) {
 		return
 	}
 
-	var user models.UserManajemen
+	var user models.User
 	if err := config.DB.First(&user, pesertaID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Data peserta tidak ditemukan")
 		return
@@ -538,7 +547,7 @@ func GetSertifikatPesertaSaya(c *gin.Context) {
 
 	var pendaftaran models.PendaftaranMagang
 	hasPendaftaran := config.DB.
-		Where("akun_peserta_id = ?", pesertaID).
+		Where("user_id = ?", pesertaID).
 		Order("id desc").
 		First(&pendaftaran).Error == nil
 
@@ -624,7 +633,7 @@ func GetTemplateSertifikat(c *gin.Context) {
 	utils.SuccessResponse(c, http.StatusOK, "Template berhasil diambil", t)
 }
 
-const maxTemplateFileSize = 10 << 20 // 10MB
+const maxTemplateFileSize = 2 << 20 // 2 MB
 
 // [ROLE: ADMIN]
 // CreateTemplateSertifikat membuat desain template sertifikat baru lengkap dengan unggahan file background (PNG/JPG/PDF) dan konfigurasi tata letak.
@@ -648,7 +657,7 @@ func CreateTemplateSertifikat(c *gin.Context) {
 		return
 	}
 	if file.Size > maxTemplateFileSize {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 10MB")
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 
@@ -829,7 +838,7 @@ func UploadFileTemplateSertifikat(c *gin.Context) {
 		return
 	}
 	if file.Size > maxTemplateFileSize {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 10MB")
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 

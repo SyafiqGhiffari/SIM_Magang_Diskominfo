@@ -112,7 +112,7 @@ func KirimEmailKeSemuaAdmin(subject, body string) {
 		return
 	}
 	var adminEmails []string
-	notifDB.Model(&models.UserManajemen{}).
+	notifDB.Model(&models.User{}).
 		Where("role = 'admin' AND status_akun = 'aktif' AND email IS NOT NULL AND email != ''").
 		Pluck("email", &adminEmails)
 
@@ -173,10 +173,11 @@ func JalankanPengingatAdmin() {
 		)
 	}
 
-	// 2) Sudah diterima tapi akun peserta belum dibuat
+	// 2) Sudah diterima tapi role user belum berubah menjadi peserta
 	var belumAkun int64
 	notifDB.Model(&models.PendaftaranMagang{}).
-		Where("status_pendaftaran = 'diterima' AND akun_peserta_id IS NULL").
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role != 'peserta'").
 		Count(&belumAkun)
 	if belumAkun > 0 {
 		KirimNotifikasiAdmin(
@@ -190,7 +191,8 @@ func JalankanPengingatAdmin() {
 	// 3) Peserta aktif belum ditugaskan mentor
 	var belumMentor int64
 	notifDB.Model(&models.PendaftaranMagang{}).
-		Where("akun_peserta_id IS NOT NULL AND mentor_id IS NULL AND tanggal_selesai >= ?", hariIni).
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta' AND u.status_akun = 'aktif' AND u.status_magang != 'selesai' AND pendaftaran_magangs.mentor_id IS NULL AND (pendaftaran_magangs.tanggal_selesai IS NULL OR pendaftaran_magangs.tanggal_selesai >= ?)", hariIni).
 		Count(&belumMentor)
 	if belumMentor > 0 {
 		KirimNotifikasiAdmin(
@@ -204,8 +206,9 @@ func JalankanPengingatAdmin() {
 	// 4) Masa magang sudah selesai tapi sertifikat belum diterbitkan
 	var belumSertifikat int64
 	notifDB.Model(&models.PendaftaranMagang{}).
-		Where(`akun_peserta_id IS NOT NULL AND tanggal_selesai < ?
-		       AND akun_peserta_id NOT IN (SELECT akun_peserta_id FROM sertifikats)`, hariIni).
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where(`u.role = 'peserta' AND pendaftaran_magangs.tanggal_selesai < ?
+		       AND pendaftaran_magangs.user_id NOT IN (SELECT akun_peserta_id FROM sertifikats)`, hariIni).
 		Count(&belumSertifikat)
 	if belumSertifikat > 0 {
 		KirimNotifikasiAdmin(

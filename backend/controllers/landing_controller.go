@@ -53,7 +53,7 @@ func defaultPengaturanLanding() models.PengaturanLandingPage {
 		HeroJudulHighlight: "Diskominfo Ponorogo",
 		HeroSubjudul:       "Bergabunglah dalam transformasi digital menuju Sistem Pemerintahan Berbasis Elektronik (SPBE). Dapatkan pengalaman nyata melayani publik melalui teknologi informasi.",
 		HeroCtaTeks:        "Daftar Magang Sekarang",
-		HeroCtaLink:        "/pilih-pendaftaran",
+		HeroCtaLink:        "/register",
 		HeroCtaTutupTeks:   "Pendaftaran Sedang Ditutup",
 		HeroCta2Teks:       "Lihat Program",
 		HeroCta2Link:       "/program-magang",
@@ -486,9 +486,6 @@ func UploadFilePengaturanLanding(c *gin.Context) {
 	}
 
 	batasUkuran := int64(maxLogoSize)
-	if jenis == "foto-kantor" || jenis == "og-image" {
-		batasUkuran = 5 << 20 // foto kantor & OG image boleh sampai 5 MB
-	}
 	if file.Size > batasUkuran {
 		utils.ErrorResponse(c, http.StatusBadRequest,
 			fmt.Sprintf("Ukuran file maksimal %d MB", batasUkuran/(1<<20)))
@@ -619,7 +616,7 @@ func DeleteFilePengaturanLanding(c *gin.Context) {
 // ── HERO SLIDES (BANNER UTAMA) ───────────────────────────────────────────────
 // ==============================================================================
 
-const maxSlideSize = 5 << 20 // 5 MB
+const maxSlideSize = 2 << 20 // 2 MB
 
 // Diisi dengan gambar bawaan supaya tampilan landing page langsung aktif
 func seedHeroSlideJikaKosong() {
@@ -649,7 +646,7 @@ func simpanGambarSlide(c *gin.Context) (string, error, bool) {
 	}
 
 	if file.Size > maxSlideSize {
-		return "", fmt.Errorf("Ukuran gambar maksimal 5 MB"), true
+		return "", fmt.Errorf("Ukuran gambar maksimal 2 MB"), true
 	}
 
 	ext := strings.ToLower(filepath.Ext(file.Filename))

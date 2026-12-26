@@ -151,8 +151,8 @@ func UploadFilePengaturanSurat(c *gin.Context) {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Format file harus PNG, JPG, atau JPEG")
 		return
 	}
-	if file.Size > 5<<20 {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 5MB")
+	if file.Size > 2<<20 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 
@@ -259,7 +259,7 @@ type SuratPenerimaanInput struct {
 // Endpoint: GET /api/manajemen/admin/surat-penerimaan
 func GetAllSuratPenerimaan(c *gin.Context) {
 	var pendaftaranList []models.PendaftaranMagang
-	if err := config.DB.Where("status_pendaftaran = ?", "diterima").
+	if err := config.DB.Preload("Kelompok").Where("status_pendaftaran = ?", "diterima").
 		Order("updated_at desc").Find(&pendaftaranList).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal mengambil data pendaftaran")
 		return
@@ -273,35 +273,61 @@ func GetAllSuratPenerimaan(c *gin.Context) {
 	}
 
 	type Resp struct {
-		PendaftaranID uint                    `json:"pendaftaran_id"`
-		Nama          string                  `json:"nama"`
-		Kategori      string                  `json:"kategori"`
-		NomorInduk    string                  `json:"nomor_induk"`
-		Institusi     string                  `json:"institusi"`
-		Bidang        string                  `json:"bidang"`
-		FilePasFoto   string                  `json:"file_pas_foto"`
-		TanggalMulai  string                  `json:"tanggal_mulai"`
-		TanggalAkhir  string                  `json:"tanggal_selesai"`
-		Surat         *models.SuratPenerimaan `json:"surat"`
+		PendaftaranID  uint                    `json:"pendaftaran_id"`
+		Nama           string                  `json:"nama"`
+		Email          string                  `json:"email"`
+		Kategori       string                  `json:"kategori"`
+		NomorInduk     string                  `json:"nomor_induk"`
+		Institusi      string                  `json:"institusi"`
+		AsalKampus     string                  `json:"asal_kampus"`
+		Fakultas       string                  `json:"fakultas"`
+		ProgramStudi   string                  `json:"program_studi"`
+		AsalSekolah    string                  `json:"asal_sekolah"`
+		JurusanSekolah string                  `json:"jurusan_sekolah"`
+		Bidang         string                  `json:"bidang"`
+		FilePasFoto    string                  `json:"file_pas_foto"`
+		TanggalMulai   string                  `json:"tanggal_mulai"`
+		TanggalAkhir   string                  `json:"tanggal_selesai"`
+		Surat          *models.SuratPenerimaan `json:"surat"`
+		utils.TeamMeta
 	}
 
+	_, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	result := make([]Resp, 0, len(pendaftaranList))
 	for _, p := range pendaftaranList {
 		nomorInduk, institusi := p.NpmNim, p.AsalKampus
 		if p.KategoriPendaftar == "siswa" {
 			nomorInduk, institusi = p.Nisn, p.AsalSekolah
 		}
+		kodeTim := ""
+		if p.Kelompok != nil {
+			kodeTim = p.Kelompok.KodeTim
+		}
 
 		item := Resp{
-			PendaftaranID: p.ID,
-			Nama:          p.NamaLengkap,
-			Kategori:      p.KategoriPendaftar,
-			NomorInduk:    nomorInduk,
-			Institusi:     institusi,
-			Bidang:        p.PosisiBidang,
-			FilePasFoto:   p.FilePasFoto,
-			TanggalMulai:  p.TanggalMulai,
-			TanggalAkhir:  p.TanggalSelesai,
+			PendaftaranID:  p.ID,
+			Nama:           p.NamaLengkap,
+			Email:          p.Email,
+			Kategori:       p.KategoriPendaftar,
+			NomorInduk:     nomorInduk,
+			Institusi:      institusi,
+			AsalKampus:     p.AsalKampus,
+			Fakultas:       p.Fakultas,
+			ProgramStudi:   p.ProgramStudi,
+			AsalSekolah:    p.AsalSekolah,
+			JurusanSekolah: p.JurusanSekolah,
+			Bidang:         p.PosisiBidang,
+			FilePasFoto:    p.FilePasFoto,
+			TanggalMulai:   p.TanggalMulai,
+			TanggalAkhir:   p.TanggalSelesai,
+		}
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			item.TeamMeta = meta
+		} else {
+			item.KelompokID = p.KelompokID
+			item.KodeTim = kodeTim
+			item.PeranKelompok = p.PeranKelompok
+			item.UrutanAnggota = p.UrutanAnggota
 		}
 		if s, ok := suratByPendaftaran[p.ID]; ok {
 			salinan := s
@@ -443,6 +469,13 @@ func kirimEmailSuratPenerimaan(surat models.SuratPenerimaan, pendaftaran models.
 			namaInstansi = tpl.NamaInstansi
 		}
 	}
+	if namaInstansi == "" {
+		if tplAktif, err := TemplateSuratAktif(nil); err == nil && tplAktif.NamaInstansi != "" {
+			namaInstansi = tplAktif.NamaInstansi
+		} else {
+			namaInstansi = "Dinas Komunikasi dan Informatika Kabupaten Ponorogo"
+		}
+	}
 
 	namaBerkas := filepath.Base(surat.FileSurat)
 	urlBerkas := urlPublikBerkas(surat.FileSurat)
@@ -567,8 +600,13 @@ func CreateSuratPenerimaan(c *gin.Context) {
 		InstitusiTujuan: strings.TrimSpace(input.InstitusiTujuan),
 		KotaTujuan:      strings.TrimSpace(input.KotaTujuan),
 
-		NomorSuratPengantar:   strings.TrimSpace(input.NomorSuratPengantar),
-		TanggalSuratPengantar: strings.TrimSpace(input.TanggalSuratPengantar),
+		NomorSuratPengantar: strings.TrimSpace(input.NomorSuratPengantar),
+		TanggalSuratPengantar: func() *string {
+			if s := strings.TrimSpace(input.TanggalSuratPengantar); s != "" {
+				return &s
+			}
+			return nil
+		}(),
 
 		SnapshotNama:       pendaftaran.NamaLengkap,
 		SnapshotNomorInduk: nomorInduk,
@@ -583,9 +621,10 @@ func CreateSuratPenerimaan(c *gin.Context) {
 		SnapshotPangkatTtd: tpl.PangkatPenandatangan,
 		SnapshotNipTtd:     tpl.NipPenandatangan,
 
-		JudulSurat:  judul,
-		JenisMagang: jenis,
-		DibuatOleh:  dibuatOleh,
+		JudulSurat:       judul,
+		JenisMagang:      jenis,
+		MetodePenerbitan: "sistem",
+		DibuatOleh:       dibuatOleh,
 	}
 
 	if err := config.DB.Create(&surat).Error; err != nil {
@@ -637,6 +676,195 @@ func CreateSuratPenerimaan(c *gin.Context) {
 }
 
 // [ROLE: ADMIN]
+// UploadSuratPenerimaanTTE menerima berkas PDF surat penerimaan yang telah ditandatangani
+// secara elektronik (TTE) resmi pemerintah, menerbitkan surat, dan mengirimkannya ke email peserta.
+// Endpoint: POST /api/manajemen/admin/surat-penerimaan/upload-tte
+func UploadSuratPenerimaanTTE(c *gin.Context) {
+	pendaftaranIDStr := strings.TrimSpace(c.PostForm("pendaftaran_magang_id"))
+	if pendaftaranIDStr == "" {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Pendaftar wajib ditentukan")
+		return
+	}
+
+	var pendaftaranID uint64
+	if _, err := fmt.Sscanf(pendaftaranIDStr, "%d", &pendaftaranID); err != nil || pendaftaranID == 0 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "ID pendaftaran tidak valid")
+		return
+	}
+
+	var pendaftaran models.PendaftaranMagang
+	if err := config.DB.First(&pendaftaran, pendaftaranID).Error; err != nil {
+		utils.ErrorResponse(c, http.StatusNotFound, "Data pendaftaran tidak ditemukan")
+		return
+	}
+	if pendaftaran.StatusPendaftaran != "diterima" {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Surat penerimaan hanya bisa dibuat untuk pendaftar berstatus diterima")
+		return
+	}
+
+	nomorSurat := strings.TrimSpace(c.PostForm("nomor_surat"))
+	if nomorSurat == "" {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Nomor surat wajib diisi")
+		return
+	}
+
+	tanggalTerbit := strings.TrimSpace(c.PostForm("tanggal_terbit"))
+	if tanggalTerbit == "" {
+		tanggalTerbit = time.Now().Format("2006-01-02")
+	}
+
+	// Cek apakah surat untuk pendaftar ini sudah ada sebelumnya
+	var surat models.SuratPenerimaan
+	existingSurat := false
+	if err := config.DB.Where("pendaftaran_magang_id = ?", pendaftaran.ID).First(&surat).Error; err == nil {
+		existingSurat = true
+	} else {
+		suratIDStr := strings.TrimSpace(c.PostForm("surat_id"))
+		if suratIDStr != "" {
+			var sID uint64
+			if _, err := fmt.Sscanf(suratIDStr, "%d", &sID); err == nil && sID > 0 {
+				if err := config.DB.First(&surat, sID).Error; err == nil {
+					existingSurat = true
+				}
+			}
+		}
+	}
+
+	// Validasi keunikan nomor surat
+	var jumlah int64
+	queryCek := config.DB.Model(&models.SuratPenerimaan{}).Where("nomor_surat = ?", nomorSurat)
+	if existingSurat {
+		queryCek = queryCek.Where("id <> ?", surat.ID)
+	}
+	queryCek.Count(&jumlah)
+	if jumlah > 0 {
+		utils.ErrorResponse(c, http.StatusConflict, "Nomor surat sudah dipakai surat lain")
+		return
+	}
+
+	// Periksa file PDF - wajib diunggah
+	file, fileErr := c.FormFile("file")
+	if fileErr != nil || file == nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Berkas PDF surat TTE wajib diunggah")
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	if ext != ".pdf" {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Format berkas harus berupa dokumen PDF (.pdf)")
+		return
+	}
+	if file.Size > 2*1024*1024 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran berkas PDF maksimal 2 MB")
+		return
+	}
+
+	uploadDir := filepath.Join("uploads", "surat-penerimaan")
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyiapkan direktori penyimpanan berkas")
+		return
+	}
+
+	fileName := fmt.Sprintf("surat-tte-%d-%d.pdf", pendaftaran.ID, time.Now().UnixNano())
+	dst := filepath.Join(uploadDir, fileName)
+	if err := c.SaveUploadedFile(file, dst); err != nil {
+		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyimpan berkas PDF surat: "+err.Error())
+		return
+	}
+	savedFilePath := filepath.ToSlash(dst)
+
+	adminID, _ := c.Get("user_id")
+	dibuatOleh := uint(0)
+	if v, ok := adminID.(uint); ok {
+		dibuatOleh = v
+	} else if v, ok := adminID.(float64); ok {
+		dibuatOleh = uint(v)
+	}
+
+	if existingSurat {
+		if surat.FileSurat != "" && surat.FileSurat != savedFilePath {
+			_ = os.Remove(filepath.FromSlash(surat.FileSurat))
+		}
+		surat.FileSurat = savedFilePath
+		surat.NomorSurat = nomorSurat
+		surat.TanggalTerbit = tanggalTerbit
+		surat.MetodePenerbitan = "tte"
+		if surat.DibuatOleh == 0 {
+			surat.DibuatOleh = dibuatOleh
+		}
+		if err := config.DB.Save(&surat).Error; err != nil {
+			utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal memperbarui data surat penerimaan")
+			return
+		}
+	} else {
+		nomorInduk, labelInduk := pendaftaran.NpmNim, "NPM"
+		institusi := pendaftaran.AsalKampus
+
+		if pendaftaran.KategoriPendaftar == "siswa" {
+			nomorInduk, labelInduk = pendaftaran.Nisn, "NISN"
+			institusi = pendaftaran.AsalSekolah
+		}
+
+		surat = models.SuratPenerimaan{
+			PendaftaranMagangID: pendaftaran.ID,
+			NomorSurat:          nomorSurat,
+			TanggalTerbit:       tanggalTerbit,
+			JabatanTujuan:       "",
+			UnitTujuan:          "",
+			InstitusiTujuan:     institusi,
+			KotaTujuan:          "",
+			SnapshotNama:        pendaftaran.NamaLengkap,
+			SnapshotNomorInduk:  nomorInduk,
+			SnapshotLabelInduk:  labelInduk,
+			SnapshotKategori:    pendaftaran.KategoriPendaftar,
+			SnapshotBidang:      pendaftaran.PosisiBidang,
+			SnapshotMulai:       pendaftaran.TanggalMulai,
+			SnapshotSelesai:     pendaftaran.TanggalSelesai,
+			SnapshotJabatanTtd:  "Kepala Dinas Komunikasi dan Informatika",
+			SnapshotNamaTtd:     "TTE Tersertifikasi Pemerintah",
+			JudulSurat:          "Surat Penerimaan Magang (TTE)",
+			JenisMagang:         "Praktik Kerja Lapangan / Magang",
+			FileSurat:           savedFilePath,
+			MetodePenerbitan:    "tte",
+			DibuatOleh:          dibuatOleh,
+		}
+
+		if err := config.DB.Create(&surat).Error; err != nil {
+			_ = os.Remove(filepath.FromSlash(savedFilePath))
+			utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyimpan surat penerimaan ber-TTE")
+			return
+		}
+
+		pendaftaran.SuratPenerimaanID = &surat.ID
+		config.DB.Save(&pendaftaran)
+	}
+
+	// Kirim email jika opsi diaktifkan (default: true)
+	kirimEmailStr := strings.ToLower(strings.TrimSpace(c.PostForm("kirim_email")))
+	kirimEmail := kirimEmailStr != "false"
+	if kirimEmail {
+		if err := kirimEmailSuratPenerimaan(surat, pendaftaran); err != nil {
+			log.Println("Gagal mengirim email surat penerimaan ber-TTE:", err)
+		}
+		config.DB.First(&surat, surat.ID)
+	}
+
+	// Notifikasi admin selesai
+	go func(idP uint) {
+		services.TandaiNotifikasiAdminSelesai("surat_belum_terbit", "pendaftaran_magangs", &idP)
+		var sisa int64
+		config.DB.Model(&models.PendaftaranMagang{}).
+			Where("status_pendaftaran = ? AND surat_penerimaan_id IS NULL", "diterima").
+			Count(&sisa)
+		if sisa == 0 {
+			services.TandaiNotifikasiAdminSelesai("surat_belum_terbit", "pendaftaran_magangs", nil)
+		}
+	}(pendaftaran.ID)
+
+	utils.SuccessResponse(c, http.StatusOK, "Surat penerimaan ber-TTE berhasil diterbitkan", surat)
+}
+
+// [ROLE: ADMIN]
 // UpdateSuratPenerimaan memperbarui data isian surat penerimaan dan merender ulang dokumen fisik PDF surat di server.
 // Endpoint: PUT /api/manajemen/admin/surat-penerimaan/:id
 func UpdateSuratPenerimaan(c *gin.Context) {
@@ -678,7 +906,11 @@ func UpdateSuratPenerimaan(c *gin.Context) {
 	}
 	surat.UnitTujuan = strings.TrimSpace(input.UnitTujuan)
 	surat.NomorSuratPengantar = strings.TrimSpace(input.NomorSuratPengantar)
-	surat.TanggalSuratPengantar = strings.TrimSpace(input.TanggalSuratPengantar)
+	if s := strings.TrimSpace(input.TanggalSuratPengantar); s != "" {
+		surat.TanggalSuratPengantar = &s
+	} else {
+		surat.TanggalSuratPengantar = nil
+	}
 
 	// Ikuti template baru bila admin memilihnya; kalau tidak, pakai template
 	// yang dipakai saat surat ini diterbitkan.
@@ -714,6 +946,7 @@ func UpdateSuratPenerimaan(c *gin.Context) {
 		return
 	}
 	surat.FileSurat = filePath
+	surat.MetodePenerbitan = "sistem"
 
 	if err := config.DB.Save(&surat).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal menyimpan surat penerimaan")
@@ -1168,8 +1401,8 @@ func UploadFileTemplateSurat(c *gin.Context) {
 		utils.ErrorResponse(c, http.StatusBadRequest, "Format file harus PNG, JPG, atau JPEG")
 		return
 	}
-	if file.Size > 5<<20 {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 5MB")
+	if file.Size > 2<<20 {
+		utils.ErrorResponse(c, http.StatusBadRequest, "Ukuran file maksimal 2 MB")
 		return
 	}
 

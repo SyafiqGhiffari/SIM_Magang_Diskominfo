@@ -45,6 +45,7 @@ func JalankanSemuaPengingatOtomatis(db *gorm.DB) {
 	JalankanPengingatLogbookSore(db)
 	JalankanPengingatLaporanOtomatis(db)
 	JalankanPengingatNilaiAkhirMentor(db)
+	JalankanPengingatDanAutoRejectRevisi(db)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,24 +88,30 @@ func JalankanPengingatDeadlineTugas(db *gorm.DB) {
 		var targetPesertaIDs []uint
 		if tugas.TargetPeserta == "spesifik" {
 			db.Table("tugas_peserta_akses tpa").
-				Joins("JOIN user_manajemens u ON u.id = tpa.peserta_id").
+				Joins("JOIN users u ON u.id = tpa.peserta_id").
 				Where("tpa.tugas_id = ? AND u.status_magang = 'aktif' AND u.status_akun = 'aktif'", tugas.ID).
+				Where(`NOT EXISTS (
+					SELECT 1 FROM pendaftaran_magangs pm
+					WHERE pm.user_id = tpa.peserta_id
+					  AND pm.id = (SELECT MAX(pm2.id) FROM pendaftaran_magangs pm2 WHERE pm2.user_id = tpa.peserta_id)
+					  AND pm.tanggal_selesai IS NOT NULL AND DATE(pm.tanggal_selesai) < ?
+				)`, hariIni).
 				Pluck("tpa.peserta_id", &targetPesertaIDs)
 		} else if tugas.MentorID != nil {
 			var mentees []models.PendaftaranMagang
 			q := db.
-				Joins("JOIN user_manajemens u ON u.id = pendaftaran_magangs.akun_peserta_id").
-				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND pendaftaran_magangs.akun_peserta_id IS NOT NULL", *tugas.MentorID).
+				Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", *tugas.MentorID).
 				Where("u.status_magang = 'aktif' AND u.status_akun = 'aktif'").
 				Where("pendaftaran_magangs.tanggal_selesai IS NULL OR DATE(pendaftaran_magangs.tanggal_selesai) >= ?", hariIni)
 
 			if tugas.TargetJenjang != "" && tugas.TargetJenjang != "semua" {
 				q = q.Where("LOWER(pendaftaran_magangs.kategori_pendaftar) = ?", strings.ToLower(tugas.TargetJenjang))
 			}
-			q.Select("pendaftaran_magangs.akun_peserta_id").Find(&mentees)
+			q.Select("pendaftaran_magangs.user_id").Find(&mentees)
 			for _, m := range mentees {
-				if m.AkunPesertaID != nil {
-					targetPesertaIDs = append(targetPesertaIDs, *m.AkunPesertaID)
+				if uid := m.GetUserID(); uid > 0 {
+					targetPesertaIDs = append(targetPesertaIDs, uid)
 				}
 			}
 		}
@@ -143,7 +150,7 @@ func JalankanPengingatDeadlineTugas(db *gorm.DB) {
 				UrlTujuan:    "/peserta/pembelajaran/tugas",
 			})
 
-			var user models.UserManajemen
+			var user models.User
 			if err := db.Select("id, nama, email").First(&user, pid).Error; err == nil && user.Email != "" {
 				bodyEmail := emailtemplates.TemplatePengingatDeadlineTugas(user.Nama, tugas.Judul, dlFormatted)
 				_ = SendEmail(user.Email, "Pengingat Batas Pengumpulan Tugas: "+tugas.Judul, bodyEmail)
@@ -203,7 +210,7 @@ func JalankanPengingatLogbookSore(db *gorm.DB) {
 			UrlTujuan:    "/peserta/presensi",
 		})
 
-		var user models.UserManajemen
+		var user models.User
 		if err := db.Select("id, nama, email").First(&user, p.PesertaID).Error; err == nil && user.Email != "" {
 			tglIndo := FormatTanggalSurat(hariIni)
 			bodyEmail := emailtemplates.TemplatePengingatLogbook(user.Nama, tglIndo)
@@ -227,14 +234,16 @@ func JalankanPengingatLaporanOtomatis(db *gorm.DB) {
 
 	// Cari peserta aktif yang belum mengunggah laporan akhir
 	var daftarPendaftaran []models.PendaftaranMagang
-	if err := db.Where("status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL AND (file_laporan_akhir IS NULL OR file_laporan_akhir = '') AND (status_laporan_akhir IS NULL OR status_laporan_akhir != 'disetujui') AND tanggal_selesai IS NOT NULL").
+	if err := db.Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta' AND u.status_akun = 'aktif' AND u.status_magang = 'aktif' AND (pendaftaran_magangs.file_laporan_akhir IS NULL OR pendaftaran_magangs.file_laporan_akhir = '') AND (pendaftaran_magangs.status_laporan_akhir IS NULL OR pendaftaran_magangs.status_laporan_akhir != 'disetujui') AND pendaftaran_magangs.tanggal_selesai IS NOT NULL").
 		Find(&daftarPendaftaran).Error; err != nil {
 		log.Println("[pengingat-laporan] gagal query pendaftaran magang:", err)
 		return
 	}
 
 	for _, pm := range daftarPendaftaran {
-		if pm.AkunPesertaID == nil {
+		uid := pm.GetUserID()
+		if uid == 0 {
 			continue
 		}
 
@@ -258,13 +267,13 @@ func JalankanPengingatLaporanOtomatis(db *gorm.DB) {
 		// Deduplikasi: satu kali pengingat laporan per peserta per hari
 		var sudahNotif int64
 		db.Model(&models.Notifikasi{}).
-			Where("target_user_id = ? AND tipe = 'laporan_akhir' AND DATE(created_at) = ?", *pm.AkunPesertaID, hariIni).
+			Where("target_user_id = ? AND tipe = 'laporan_akhir' AND DATE(created_at) = ?", uid, hariIni).
 			Count(&sudahNotif)
 		if sudahNotif > 0 {
 			continue
 		}
 
-		pCopy := *pm.AkunPesertaID
+		pCopy := uid
 		pmID := pm.ID
 		tglSelesaiIndo := FormatTanggalSurat(tglSelesaiStr)
 
@@ -280,8 +289,8 @@ func JalankanPengingatLaporanOtomatis(db *gorm.DB) {
 			UrlTujuan:    "/peserta/penilaian/laporan",
 		})
 
-		var user models.UserManajemen
-		if err := db.Select("id, nama, email").First(&user, *pm.AkunPesertaID).Error; err == nil && user.Email != "" {
+		var user models.User
+		if err := db.Select("id, nama, email").First(&user, uid).Error; err == nil && user.Email != "" {
 			bodyEmail := emailtemplates.TemplatePengingatLaporanOtomatis(user.Nama, sisaHari, tglSelesaiIndo)
 			_ = SendEmail(user.Email, fmt.Sprintf("Pengingat Pengunggahan Laporan Akhir Magang (H-%d)", sisaHari), bodyEmail)
 		}
@@ -303,14 +312,16 @@ func JalankanPengingatNilaiAkhirMentor(db *gorm.DB) {
 
 	// Cari pendaftaran yang mentornya sudah ditentukan dan periode selesai magangnya mendekati (H-3 s.d. +14 hari lewat)
 	var daftarPendaftaran []models.PendaftaranMagang
-	if err := db.Where("status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL AND mentor_id IS NOT NULL AND tanggal_selesai IS NOT NULL").
+	if err := db.Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta' AND u.status_akun = 'aktif' AND pendaftaran_magangs.mentor_id IS NOT NULL AND pendaftaran_magangs.tanggal_selesai IS NOT NULL").
 		Find(&daftarPendaftaran).Error; err != nil {
 		log.Println("[pengingat-nilai-mentor] gagal query pendaftaran magang:", err)
 		return
 	}
 
 	for _, pm := range daftarPendaftaran {
-		if pm.AkunPesertaID == nil || pm.MentorID == nil {
+		uid := pm.GetUserID()
+		if uid == 0 || pm.MentorID == nil {
 			continue
 		}
 
@@ -334,7 +345,7 @@ func JalankanPengingatNilaiAkhirMentor(db *gorm.DB) {
 		// Periksa apakah mentor sudah memfinalisasi nilai akhir 4 pilar kompetensi peserta ini
 		var countFinal int64
 		db.Model(&models.PenilaianMagang{}).
-			Where("peserta_id = ? AND status_penilaian = 'final'", *pm.AkunPesertaID).
+			Where("peserta_id = ? AND status_penilaian = 'final'", uid).
 			Count(&countFinal)
 		if countFinal > 0 {
 			continue
@@ -370,7 +381,7 @@ func JalankanPengingatNilaiAkhirMentor(db *gorm.DB) {
 			UrlTujuan:    "/mentor/penilaian",
 		})
 
-		var mentor models.UserManajemen
+		var mentor models.User
 		if err := db.Select("id, nama, email").First(&mentor, *pm.MentorID).Error; err == nil && mentor.Email != "" {
 			subject := fmt.Sprintf("Pengingat Evaluasi Nilai Akhir: %s", pm.NamaLengkap)
 			body := emailtemplates.TemplatePengingatNilaiAkhirMentor(mentor.Nama, pm.NamaLengkap, sisaHari, tglSelesaiIndo)
@@ -612,11 +623,208 @@ func JalankanPengingatPresensiPulang(db *gorm.DB) {
 			UrlTujuan:    "/peserta/presensi",
 		})
 
-		var user models.UserManajemen
+		var user models.User
 		if err := db.Select("id, nama, email").First(&user, p.PesertaID).Error; err == nil && user.Email != "" {
 			tglIndo := FormatTanggalSurat(hariIni)
 			bodyEmail := emailtemplates.TemplatePengingatPresensiPulang(user.Nama, tglIndo, jamPulang)
 			_ = SendEmail(user.Email, "Pengingat Presensi Pulang & Logbook - "+tglIndo, bodyEmail)
+		}
+	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. PENGINGAT REVISI BERKAS (H-3, H-1) & AUTO-REJECT SETELAH 14 HARI
+// ─────────────────────────────────────────────────────────────────────────────
+
+// JalankanPengingatDanAutoRejectRevisi memeriksa pendaftar berstatus "revisi":
+// - Melewati batas_revisi_pada -> otomatis berubah menjadi "ditolak" + email & notifikasi.
+// - H-3 & H-1 sebelum batas_revisi_pada -> mengirim email & notifikasi pengingat.
+func JalankanPengingatDanAutoRejectRevisi(db *gorm.DB) {
+	sekarang := utils.SekarangWIB()
+	hariIni := utils.TanggalHariIni()
+
+	var daftarRevisi []models.PendaftaranMagang
+	if err := db.Where("status_pendaftaran = 'revisi' AND batas_revisi_pada IS NOT NULL").
+		Order("urutan_anggota asc, id asc").
+		Find(&daftarRevisi).Error; err != nil {
+		log.Println("[pengingat-revisi] gagal query pendaftaran revisi:", err)
+		return
+	}
+
+	seenKelompok := map[uint]bool{}
+	for _, pm := range daftarRevisi {
+		if pm.KelompokID != nil {
+			if seenKelompok[*pm.KelompokID] {
+				continue
+			}
+			seenKelompok[*pm.KelompokID] = true
+		}
+
+		if pm.BatasRevisiPada == nil {
+			continue
+		}
+		batasWIB := pm.BatasRevisiPada.In(utils.WIB())
+		batasText := utils.FormatTanggalWaktuWIB(batasWIB)
+
+		// Cari wakil ketua (atau baris saat ini bila pendaftaran individu) untuk notifikasi & email
+		ketua := pm
+		if pm.KelompokID != nil {
+			var foundKetua models.PendaftaranMagang
+			if err := db.Where("kelompok_id = ? AND (peran_kelompok = 'ketua' OR urutan_anggota = 1)", *pm.KelompokID).
+				First(&foundKetua).Error; err == nil {
+				ketua = foundKetua
+			}
+		}
+		ketuaUID := ketua.GetUserID()
+
+		// 1. Auto-reject kapan saja begitu melewati batas waktu revisi
+		if sekarang.After(batasWIB) {
+			alasanTolak := fmt.Sprintf(
+				"Pendaftaran ditolak secara otomatis oleh sistem karena berkas perbaikan belum dikirimkan hingga melewati batas waktu revisi (%s).",
+				batasText,
+			)
+			var affected int64
+			if pm.KelompokID != nil {
+				_ = db.Model(&models.KelompokPendaftaran{}).
+					Where("id = ? AND status_kelompok = 'revisi'", *pm.KelompokID).
+					Updates(map[string]interface{}{
+						"status_kelompok":           "ditolak",
+						"catatan_admin":             alasanTolak,
+						"revisi_diminta_pada":       nil,
+						"batas_revisi_pada":         nil,
+						"pengingat_revisi_terakhir": "expired",
+					})
+				res := db.Model(&models.PendaftaranMagang{}).
+					Where("kelompok_id = ? AND status_pendaftaran = 'revisi'", *pm.KelompokID).
+					Updates(map[string]interface{}{
+						"status_pendaftaran":        "ditolak",
+						"catatan_admin":             alasanTolak,
+						"revisi_diminta_pada":       nil,
+						"batas_revisi_pada":         nil,
+						"pengingat_revisi_terakhir": "expired",
+						"surat_penerimaan_id":       nil,
+					})
+				if res.Error == nil {
+					affected = res.RowsAffected
+				}
+			} else {
+				res := db.Model(&models.PendaftaranMagang{}).
+					Where("id = ? AND status_pendaftaran = 'revisi'", pm.ID).
+					Updates(map[string]interface{}{
+						"status_pendaftaran":        "ditolak",
+						"catatan_admin":             alasanTolak,
+						"revisi_diminta_pada":       nil,
+						"batas_revisi_pada":         nil,
+						"pengingat_revisi_terakhir": "expired",
+						"surat_penerimaan_id":       nil,
+					})
+				if res.Error == nil {
+					affected = res.RowsAffected
+				}
+			}
+			if affected == 0 {
+				continue
+			}
+
+			if ketuaUID > 0 {
+				_ = db.Model(&models.User{}).
+					Where("id = ? AND role = 'peserta'", ketuaUID).
+					Update("role", "pendaftar").Error
+				uID := ketuaUID
+				pmID := ketua.ID
+				KirimNotifikasi(NotifikasiInput{
+					TargetRole:   "pendaftar",
+					TargetUserID: &uID,
+					Tipe:         "revisi_ditolak_otomatis",
+					Prioritas:    "tinggi",
+					Judul:        "Pendaftaran Ditolak Otomatis",
+					Pesan:        alasanTolak,
+					RefTabel:     "pendaftaran_magangs",
+					RefID:        &pmID,
+					UrlTujuan:    "/pendaftaran/dashboard",
+				})
+			}
+
+			if strings.TrimSpace(ketua.Email) != "" {
+				subject := emailtemplates.SubjectStatusPendaftaran("ditolak")
+				body := emailtemplates.TemplateStatusPendaftaran(ketua.NamaLengkap, "ditolak", alasanTolak)
+				_ = SendEmail(ketua.Email, subject, body)
+			}
+			continue
+		}
+
+		// 2. Pengingat H-3 dan H-1 pada rentang jam wajar (08:00 - 21:00 WIB)
+		if sekarang.Hour() < 8 || sekarang.Hour() > 21 {
+			continue
+		}
+		// Jangan kirim pengingat di hari yang sama admin baru meminta revisi
+		if pm.RevisiDimintaPada != nil && pm.RevisiDimintaPada.In(utils.WIB()).Format("2006-01-02") == hariIni {
+			continue
+		}
+
+		sisaHari := utils.SisaHariKalenderWIB(sekarang, batasWIB)
+		var milestone string
+		if sisaHari <= 1 {
+			if pm.PengingatRevisiTerakhir == "h1" || pm.PengingatRevisiTerakhir == "expired" {
+				continue
+			}
+			milestone = "h1"
+		} else if sisaHari <= 3 {
+			if pm.PengingatRevisiTerakhir != "" {
+				continue
+			}
+			milestone = "h3"
+		} else {
+			continue
+		}
+
+		var updatedRows int64
+		if pm.KelompokID != nil {
+			_ = db.Model(&models.KelompokPendaftaran{}).
+				Where("id = ? AND status_kelompok = 'revisi'", *pm.KelompokID).
+				Update("pengingat_revisi_terakhir", milestone)
+			res := db.Model(&models.PendaftaranMagang{}).
+				Where("kelompok_id = ? AND status_pendaftaran = 'revisi' AND COALESCE(pengingat_revisi_terakhir, '') NOT IN (?, 'expired')", *pm.KelompokID, milestone).
+				Update("pengingat_revisi_terakhir", milestone)
+			if res.Error == nil {
+				updatedRows = res.RowsAffected
+			}
+		} else {
+			res := db.Model(&models.PendaftaranMagang{}).
+				Where("id = ? AND status_pendaftaran = 'revisi' AND COALESCE(pengingat_revisi_terakhir, '') NOT IN (?, 'expired')", pm.ID, milestone).
+				Update("pengingat_revisi_terakhir", milestone)
+			if res.Error == nil {
+				updatedRows = res.RowsAffected
+			}
+		}
+		if updatedRows == 0 {
+			continue
+		}
+
+		labelJudul := fmt.Sprintf("Pengingat H-%d: Batas Revisi Berkas Magang", sisaHari)
+		if sisaHari <= 0 {
+			labelJudul = "Hari Terakhir: Batas Revisi Berkas Magang"
+		}
+		if ketuaUID > 0 {
+			uID := ketuaUID
+			pmID := ketua.ID
+			KirimNotifikasi(NotifikasiInput{
+				TargetRole:   "pendaftar",
+				TargetUserID: &uID,
+				Tipe:         "pengingat_revisi_" + milestone,
+				Prioritas:    "tinggi",
+				Judul:        labelJudul,
+				Pesan:        fmt.Sprintf("Tenggat perbaikan berkas Anda berakhir pada %s. Segera unggah revisi agar pendaftaran tidak ditolak otomatis.", batasText),
+				RefTabel:     "pendaftaran_magangs",
+				RefID:        &pmID,
+				UrlTujuan:    "/pendaftaran/dashboard",
+			})
+		}
+
+		if strings.TrimSpace(ketua.Email) != "" {
+			subject := emailtemplates.SubjectPengingatRevisiDokumen(sisaHari)
+			body := emailtemplates.TemplatePengingatRevisiDokumen(ketua.NamaLengkap, ketua.CatatanAdmin, sisaHari, batasText)
+			_ = SendEmail(ketua.Email, subject, body)
 		}
 	}
 }

@@ -5,8 +5,16 @@ import "time"
 type PendaftaranMagang struct {
 	ID uint `gorm:"primaryKey" json:"id"`
 
-	UserPendaftaranID uint            `gorm:"not null" json:"user_pendaftaran_id"`
-	UserPendaftaran   UserPendaftaran `gorm:"foreignKey:UserPendaftaranID" json:"user_pendaftaran,omitempty"`
+	// UserID bersifat nullable selama anggota tim berstatus draft/menunggu/revisi/ditolak,
+	// dan otomatis diisi ketika tim diterima dan akun peserta dibuatkan.
+	UserID *uint `gorm:"index" json:"user_id"`
+	User   User  `gorm:"foreignKey:UserID" json:"user,omitempty"`
+
+	// Relasi opsional bila pendaftaran merupakan bagian dari pengajuan berkelompok
+	KelompokID    *uint                `gorm:"index" json:"kelompok_id"`
+	Kelompok      *KelompokPendaftaran `gorm:"foreignKey:KelompokID" json:"kelompok,omitempty"`
+	PeranKelompok string               `gorm:"type:enum('individu','ketua','anggota');default:'individu'" json:"peran_kelompok"`
+	UrutanAnggota int                  `gorm:"default:1" json:"urutan_anggota"`
 
 	KategoriPendaftar string `gorm:"type:enum('mahasiswa','siswa');not null" json:"kategori_pendaftar"`
 
@@ -54,10 +62,15 @@ type PendaftaranMagang struct {
 	StatusLaporanAkhir   string     `gorm:"type:varchar(30);default:'menunggu_review'" json:"status_laporan_akhir"`
 	CatatanMentorLaporan string     `gorm:"type:text" json:"catatan_mentor_laporan"`
 
-	StatusPendaftaran string `gorm:"type:enum('menunggu','revisi','diterima','ditolak');default:'menunggu'" json:"status_pendaftaran"`
-	CatatanAdmin      string `gorm:"type:text" json:"catatan_admin"`
-	DetailVerifikasi  string `gorm:"type:text" json:"detail_verifikasi"`
-	CatatanPeserta    string `gorm:"type:text" json:"catatan_peserta"`
+	StatusPendaftaran       string     `gorm:"type:enum('draft','menunggu','revisi','diterima','ditolak');default:'menunggu'" json:"status_pendaftaran"`
+	CatatanAdmin            string     `gorm:"type:text" json:"catatan_admin"`
+	DetailVerifikasi        string     `gorm:"type:text" json:"detail_verifikasi"`
+	CatatanPeserta          string     `gorm:"type:text" json:"catatan_peserta"`
+	RevisiDimintaPada       *time.Time `json:"revisi_diminta_pada"`
+	BatasRevisiPada         *time.Time `json:"batas_revisi_pada"`
+	PengingatRevisiTerakhir string     `gorm:"type:varchar(20)" json:"pengingat_revisi_terakhir"`
+	DiterimaPada            *time.Time `json:"diterima_pada"`
+	MinTanggalMulaiEfektif  string     `gorm:"-" json:"min_tanggal_mulai_efektif,omitempty"`
 
 	// Relasi ke surat penerimaan yang sudah diterbitkan admin (nil = belum ada).
 	// Menggantikan field lama `SuratPenerimaan string` yang hanya menyimpan
@@ -65,13 +78,10 @@ type PendaftaranMagang struct {
 	SuratPenerimaanID *uint            `json:"surat_penerimaan_id"`
 	SuratPenerimaan   *SuratPenerimaan `gorm:"foreignKey:SuratPenerimaanID" json:"surat_penerimaan,omitempty"`
 
-	AkunPesertaID *uint          `json:"akun_peserta_id"`
-	AkunPeserta   *UserManajemen `gorm:"foreignKey:AkunPesertaID" json:"akun_peserta,omitempty"`
-
 	// Mentor yang ditugaskan admin untuk membimbing peserta ini secara spesifik.
 	// Harus berasal dari mentor yang bidangnya sama dengan PosisiBidang peserta.
-	MentorID *uint          `json:"mentor_id"`
-	Mentor   *UserManajemen `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
+	MentorID *uint `json:"mentor_id"`
+	Mentor   *User `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -79,4 +89,12 @@ type PendaftaranMagang struct {
 
 func (PendaftaranMagang) TableName() string {
 	return "pendaftaran_magangs"
+}
+
+// GetUserID mengembalikan ID user pemilik pendaftaran atau 0 bila akun belum dibuat.
+func (p PendaftaranMagang) GetUserID() uint {
+	if p.UserID == nil {
+		return 0
+	}
+	return *p.UserID
 }

@@ -10,7 +10,7 @@ type TugasMagang struct {
 	Deskripsi    string     `gorm:"type:text;not null" json:"deskripsi"`
 	PosisiBidang string     `gorm:"type:varchar(100);default:'semua';index" json:"posisi_bidang"`
 	MentorID     *uint      `gorm:"index" json:"mentor_id"`
-	Mentor       *UserManajemen `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
+	Mentor       *User      `gorm:"foreignKey:MentorID" json:"mentor,omitempty"`
 
 	// TargetPeserta: "semua_bimbingan" | "mahasiswa" | "siswa" | "spesifik"
 	TargetPeserta string `gorm:"type:varchar(50);default:'semua_bimbingan';index" json:"target_peserta"`
@@ -19,11 +19,11 @@ type TugasMagang struct {
 	TargetJenjang string `gorm:"type:varchar(50);default:'semua';index" json:"target_jenjang"`
 
 	// PesertaID: untuk penugasan individual tunggal (kompatibilitas mundur)
-	PesertaID *uint          `gorm:"index" json:"peserta_id"`
-	Peserta   *UserManajemen `gorm:"foreignKey:PesertaID" json:"peserta,omitempty"`
+	PesertaID *uint `gorm:"index" json:"peserta_id"`
+	Peserta   *User `gorm:"foreignKey:PesertaID" json:"peserta,omitempty"`
 
 	// Relasi many-to-many untuk peserta bimbingan yang terpilih jika TargetPeserta = 'spesifik' (lebih dari 1 orang)
-	PesertaAkses []UserManajemen `gorm:"many2many:tugas_peserta_akses;joinForeignKey:tugas_id;joinReferences:peserta_id" json:"peserta_akses,omitempty"`
+	PesertaAkses []User `gorm:"many2many:tugas_peserta_akses;joinForeignKey:tugas_id;joinReferences:peserta_id" json:"peserta_akses,omitempty"`
 
 	FileLampiran    string     `gorm:"type:varchar(255)" json:"file_lampiran"`    // berkas acuan / aset panduan tugas
 	TautanEksternal string     `gorm:"type:varchar(255)" json:"tautan_eksternal"` // tautan referensi GitHub, Figma, Drive, docs API
@@ -50,8 +50,8 @@ type PengumpulanTugas struct {
 	TugasID uint        `gorm:"not null;index" json:"tugas_id"`
 	Tugas   TugasMagang `gorm:"foreignKey:TugasID;constraint:OnDelete:CASCADE" json:"tugas,omitempty"`
 
-	PesertaID uint          `gorm:"not null;index" json:"peserta_id"`
-	Peserta   UserManajemen `gorm:"foreignKey:PesertaID;constraint:OnDelete:CASCADE" json:"peserta,omitempty"`
+	PesertaID uint `gorm:"not null;index" json:"peserta_id"`
+	Peserta   User `gorm:"foreignKey:PesertaID;constraint:OnDelete:CASCADE" json:"peserta,omitempty"`
 
 	FilePengumpulan string `gorm:"type:varchar(255)" json:"file_pengumpulan"` // file ZIP/PDF/dokumen
 	LinkTugas       string `gorm:"type:varchar(255)" json:"link_tugas"`       // URL GitHub/Figma/Drive/Demo

@@ -27,7 +27,7 @@ type BidangInput struct {
 }
 
 // [ROLE: ADMIN]
-// GetAllBidang mengambil seluruh data master bidang magang beserta kalkulasi jumlah mentor yang bertugas.
+// GetAllBidang mengambil seluruh data master bidang magang beserta kalkulasi jumlah mentor dan peserta yang bertugas.
 // Endpoint: GET /api/manajemen/admin/bidang
 func GetAllBidang(c *gin.Context) {
 	var bidangList []models.BidangMagang
@@ -36,17 +36,31 @@ func GetAllBidang(c *gin.Context) {
 		return
 	}
 
-	// Hitung jumlah mentor per bidang (relasi sekarang ada di UserManajemen.BidangID)
+	// Hitung jumlah mentor, peserta aktif kantor, antrean booking, dan total terpesan per bidang
 	type bidangResp struct {
 		models.BidangMagang
-		JumlahMentor int64 `json:"jumlah_mentor"`
+		JumlahMentor   int64 `json:"jumlah_mentor"`
+		JumlahPeserta  int64 `json:"jumlah_peserta"`
+		JumlahAntrean  int64 `json:"jumlah_antrean"`
+		JumlahTerpesan int64 `json:"jumlah_terpesan"`
 	}
 
 	result := make([]bidangResp, 0, len(bidangList))
 	for _, b := range bidangList {
 		var jumlahMentor int64
-		config.DB.Model(&models.UserManajemen{}).Where("role = ? AND bidang_id = ?", "mentor", b.ID).Count(&jumlahMentor)
-		result = append(result, bidangResp{BidangMagang: b, JumlahMentor: jumlahMentor})
+		config.DB.Model(&models.User{}).Where("role = ? AND bidang_id = ?", "mentor", b.ID).Count(&jumlahMentor)
+
+		jumlahPeserta := utils.HitungKursiBidangAktif(config.DB, b.Nama, 0)
+		jumlahAntrean := utils.HitungKursiBidangAntrean(config.DB, b.Nama, 0, 0)
+		jumlahTerpesan := jumlahPeserta + jumlahAntrean
+
+		result = append(result, bidangResp{
+			BidangMagang:   b,
+			JumlahMentor:   jumlahMentor,
+			JumlahPeserta:  jumlahPeserta,
+			JumlahAntrean:  jumlahAntrean,
+			JumlahTerpesan: jumlahTerpesan,
+		})
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Data bidang berhasil diambil", result)
@@ -105,6 +119,31 @@ func UpdateBidang(c *gin.Context) {
 		return
 	}
 
+	// Cek jika nama bidang diubah dan nama baru sudah ada
+	if input.Nama != bidang.Nama {
+		var existing models.BidangMagang
+		if err := config.DB.Where("nama = ? AND id != ?", input.Nama, bidang.ID).First(&existing).Error; err == nil {
+			utils.ErrorResponse(c, http.StatusBadRequest, "Bidang dengan nama tersebut sudah ada")
+			return
+		}
+	}
+
+	// Validasi kuota tidak boleh lebih kecil dari jumlah kursi aktif + antrean menunggu/revisi
+	if input.Kuota > 0 {
+		countAktif := utils.HitungKursiBidangAktif(config.DB, bidang.Nama, 0)
+		countAntrean := utils.HitungKursiBidangAntrean(config.DB, bidang.Nama, 0, 0)
+		countTerpesan := countAktif + countAntrean
+
+		if int64(input.Kuota) < countTerpesan {
+			utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf(
+				"Kuota bidang tidak boleh lebih kecil dari total kursi terpakai saat ini (%d kursi: %d peserta aktif dan %d pendaftar menunggu/revisi).",
+				countTerpesan, countAktif, countAntrean,
+			))
+			return
+		}
+	}
+
+	oldNama := bidang.Nama
 	bidang.Nama = input.Nama
 	bidang.Deskripsi = input.Deskripsi
 	bidang.Kuota = input.Kuota
@@ -115,6 +154,11 @@ func UpdateBidang(c *gin.Context) {
 	if err := config.DB.Save(&bidang).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal memperbarui bidang")
 		return
+	}
+
+	// Jika nama bidang berubah, perbarui juga string posisi_bidang di pendaftaran
+	if oldNama != input.Nama {
+		config.DB.Model(&models.PendaftaranMagang{}).Where("posisi_bidang = ?", oldNama).Update("posisi_bidang", input.Nama)
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Bidang berhasil diperbarui", bidang)
@@ -158,7 +202,7 @@ func CekBidangBisaDihapus(c *gin.Context) {
 		Where("posisi_bidang = ? AND status_pendaftaran = ?", bidang.Nama, "diterima").
 		Count(&jumlahPeserta)
 
-	var mentorList []models.UserManajemen
+	var mentorList []models.User
 	config.DB.Where("role = ? AND bidang_id = ?", "mentor", bidang.ID).Find(&mentorList)
 
 	namaMentor := make([]string, 0, len(mentorList))
@@ -207,7 +251,7 @@ func DeleteBidang(c *gin.Context) {
 
 	// Cek mentor yang masih ditugaskan di bidang ini.
 	var jumlahMentor int64
-	config.DB.Model(&models.UserManajemen{}).Where("role = ? AND bidang_id = ?", "mentor", bidang.ID).Count(&jumlahMentor)
+	config.DB.Model(&models.User{}).Where("role = ? AND bidang_id = ?", "mentor", bidang.ID).Count(&jumlahMentor)
 	if jumlahMentor > 0 {
 		utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf(
 			"Bidang tidak dapat dihapus karena masih ada %d mentor yang ditugaskan di bidang ini. Pindahkan mentor tersebut terlebih dahulu melalui menu Edit Mentor.",
@@ -245,14 +289,15 @@ func GetPublicBidang(c *gin.Context) {
 		Kompetensi       []string `json:"kompetensi"`
 		Kuota            int      `json:"kuota"`
 		Terisi           int      `json:"terisi"`
+		TerisiAktif      int      `json:"terisi_aktif"`
+		Antrean          int      `json:"antrean"`
 	}
 
 	result := make([]publicBidang, 0, len(bidangList))
 	for _, b := range bidangList {
-		var terisi int64
-		config.DB.Model(&models.PendaftaranMagang{}).
-			Where("posisi_bidang = ? AND status_pendaftaran = ?", b.Nama, "diterima").
-			Count(&terisi)
+		aktif := utils.HitungKursiBidangAktif(config.DB, b.Nama, 0)
+		antrean := utils.HitungKursiBidangAntrean(config.DB, b.Nama, 0, 0)
+		terpesan := aktif + antrean
 
 		result = append(result, publicBidang{
 			ID:               b.ID,
@@ -264,7 +309,9 @@ func GetPublicBidang(c *gin.Context) {
 			Durasi:           b.Durasi,
 			Kompetensi:       pecahKompetensi(b.Kompetensi),
 			Kuota:            b.Kuota,
-			Terisi:           int(terisi),
+			Terisi:           int(terpesan),
+			TerisiAktif:      int(aktif),
+			Antrean:          int(antrean),
 		})
 	}
 
@@ -329,7 +376,7 @@ func seedTampilanBidangJikaKosong() {
 			b.DeskripsiPanjang = b.Deskripsi
 		}
 		if b.Durasi == "" {
-			b.Durasi = "Sesuai Kebutuhan Peserta"
+			b.Durasi = "Minimal 1 Bulan (Fleksibel)"
 		}
 		if b.Urutan == 0 {
 			b.Urutan = i + 1

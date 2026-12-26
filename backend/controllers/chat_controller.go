@@ -388,8 +388,6 @@ func hitungSkorFAQ(pesan string, pesanBaku map[string]bool, e *models.FaqEntry) 
 // HELPER: Cari FAQ yang paling cocok secara offline (Fuzzy Jaccard Similarity)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const similarityThreshold = 0.20 // Minimal 20% kesamaan dengan toleransi typo
-
 // findBestFAQ mengembalikan FAQ yang cukup meyakinkan untuk dijawab langsung.
 // Bila tidak ada yang melewati ambang, hasilnya nil dan pemanggil sebaiknya
 // menawarkan saran lewat cariKandidatFAQ.
@@ -499,16 +497,16 @@ func GetOrCreateChatSession(c *gin.Context) {
 	userID := uint(c.GetFloat64("user_id"))
 
 	var session models.ChatSession
-	result := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	result := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&session)
 
 	if result.Error != nil {
 		// Buat sesi baru
 		now := time.Now()
 		session = models.ChatSession{
-			UserPendaftaranID: userID,
-			Status:            "open",
-			LastMessageAt:     &now,
+			UserID:        userID,
+			Status:        "open",
+			LastMessageAt: &now,
 		}
 		if err := config.DB.Create(&session).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "Gagal membuat sesi chat"})
@@ -529,7 +527,7 @@ func GetChatMessages(c *gin.Context) {
 	userID := uint(c.GetFloat64("user_id"))
 
 	var session models.ChatSession
-	if err := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	if err := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&session).Error; err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": []interface{}{}})
 		return
@@ -565,7 +563,7 @@ func GetChatMessages(c *gin.Context) {
 
 	// Ambil riwayat penilaian peserta untuk pesan dalam sesi ini
 	var feedbacks []models.FaqFeedback
-	config.DB.Where("user_pendaftaran_id = ? AND session_id = ?", userID, session.ID).Find(&feedbacks)
+	config.DB.Where("user_id = ? AND session_id = ?", userID, session.ID).Find(&feedbacks)
 	nilaiMap := make(map[uint]bool)
 	for _, f := range feedbacks {
 		if f.MessageID != nil {
@@ -602,13 +600,13 @@ func SendChatMessage(c *gin.Context) {
 
 	// Ambil atau buat sesi
 	var session models.ChatSession
-	result := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).First(&session)
+	result := config.DB.Where("user_id = ? AND status = 'open'", userID).First(&session)
 	if result.Error != nil {
 		now := time.Now()
 		session = models.ChatSession{
-			UserPendaftaranID: userID,
-			Status:            "open",
-			LastMessageAt:     &now,
+			UserID:        userID,
+			Status:        "open",
+			LastMessageAt: &now,
 		}
 		config.DB.Create(&session)
 	}
@@ -685,7 +683,7 @@ func SendChatMessage(c *gin.Context) {
 	// Notifikasi in-app untuk admin.
 	// Digabungkan per sesi (Gabungkan=true) supaya bell tidak dibanjiri.
 	var namaPengirim string
-	var pendaftar models.UserPendaftaran
+	var pendaftar models.User
 	if err := config.DB.First(&pendaftar, userID).Error; err == nil && pendaftar.Nama != "" {
 		namaPengirim = pendaftar.Nama
 	} else {
@@ -774,7 +772,7 @@ func GetChatUnreadCount(c *gin.Context) {
 	userID := uint(c.GetFloat64("user_id"))
 
 	var session models.ChatSession
-	if err := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	if err := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&session).Error; err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": true, "unread": 0})
 		return
@@ -791,7 +789,7 @@ func GetChatUnreadCount(c *gin.Context) {
 // Endpoint: GET /api/chat/admin-status
 func GetAdminOnlineStatus(c *gin.Context) {
 	var count int64
-	config.DB.Model(&models.UserManajemen{}).
+	config.DB.Model(&models.User{}).
 		Where("role = 'admin' AND status_akun = 'aktif' AND is_online = true").
 		Count(&count)
 
@@ -904,7 +902,7 @@ func validasiFilterStatus(daftar string) (string, error) {
 // statusPendaftaranUser mengambil status pendaftaran terkini seorang pengguna.
 func statusPendaftaranUser(userID uint) (string, *models.PendaftaranMagang) {
 	var p models.PendaftaranMagang
-	err := config.DB.Where("user_pendaftaran_id = ?", userID).
+	err := config.DB.Where("user_id = ?", userID).
 		Order("created_at desc").
 		First(&p).Error
 	if err != nil {
@@ -1024,13 +1022,13 @@ func UseQuickAction(c *gin.Context) {
 
 	// Ambil atau buat sesi
 	var session models.ChatSession
-	result := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).First(&session)
+	result := config.DB.Where("user_id = ? AND status = 'open'", userID).First(&session)
 	if result.Error != nil {
 		now := time.Now()
 		session = models.ChatSession{
-			UserPendaftaranID: userID,
-			Status:            "open",
-			LastMessageAt:     &now,
+			UserID:        userID,
+			Status:        "open",
+			LastMessageAt: &now,
 		}
 		config.DB.Create(&session)
 	}
@@ -1175,7 +1173,7 @@ func rakitJawabanStatus(status string, p *models.PendaftaranMagang, pengantar st
 // Endpoint: GET /api/manajemen/admin/chat/sessions
 func AdminGetChatSessions(c *gin.Context) {
 	var sessions []models.ChatSession
-	config.DB.Preload("UserPendaftaran").
+	config.DB.Preload("User").
 		// Sematan selalu di atas, sisanya menurut pesan terakhir
 		Order("is_pinned_admin desc, last_message_at desc").
 		Find(&sessions)
@@ -1253,36 +1251,38 @@ func AdminGetChatSessions(c *gin.Context) {
 		PerluJawaban     bool       `json:"perlu_jawaban"`
 		IsPinnedAdmin    bool       `json:"is_pinned_admin"`
 		DitandaiBelumDibaca bool    `json:"ditandai_belum_dibaca"`
-		UserOnline     bool       `json:"user_online"`
-		UserLastActive *time.Time `json:"user_last_active"`
+		UserOnline          bool       `json:"user_online"`
+		UserLastActive      *time.Time `json:"user_last_active"`
+		utils.TeamMeta
 	}
 
 	// ── Bidang & institusi peserta, satu query ──
 	type barisProfil struct {
-		AkunPesertaID uint
-		Institusi     string
-		Bidang        string
+		UserID    uint
+		Institusi string
+		Bidang    string
 	}
 	var profil []barisProfil
 	config.DB.Raw(`
-		SELECT p.user_pendaftaran_id AS akun_peserta_id,
+		SELECT p.user_id AS user_id,
 		       COALESCE(NULLIF(p.asal_kampus, ''), p.asal_sekolah, '') AS institusi,
 		       COALESCE(p.posisi_bidang, '') AS bidang
 		FROM pendaftaran_magangs p
-		WHERE p.user_pendaftaran_id IN (
-			SELECT user_pendaftaran_id FROM chat_sessions WHERE id IN ?
+		WHERE p.user_id IN (
+			SELECT user_id FROM chat_sessions WHERE id IN ?
 		)
 	`, idSesi).Scan(&profil)
 
 	petaProfil := make(map[uint]barisProfil, len(profil))
 	for _, p := range profil {
-		petaProfil[p.AkunPesertaID] = p
+		petaProfil[p.UserID] = p
 	}
 
+	teamByUser, _ := utils.BuildTeamMetaLookup(config.DB)
 	result := make([]SessionResp, 0, len(sessions))
 	for _, s := range sessions {
 		pesan := petaPesan[s.ID]
-		pro := petaProfil[s.UserPendaftaran.ID]
+		pro := petaProfil[s.User.ID]
 
 		// Pratinjau lampiran ditulis sebagai keterangan, bukan nama berkas
 		// mentah, supaya barisnya tetap ringkas dan mudah dibaca.
@@ -1301,19 +1301,19 @@ func AdminGetChatSessions(c *gin.Context) {
 		// Dianggap online bila denyut terakhirnya kurang dari dua menit lalu.
 		// Ambangnya dua kali selang denyut agar satu kali gagal kirim tidak
 		// langsung membuat peserta tampak offline.
-		online := s.UserPendaftaran.LastActiveAt != nil &&
-			time.Since(*s.UserPendaftaran.LastActiveAt) < 2*time.Minute
+		online := s.User.LastActiveAt != nil &&
+			time.Since(*s.User.LastActiveAt) < 2*time.Minute
 
-		result = append(result, SessionResp{
+		resp := SessionResp{
 			ID:                  s.ID,
 			Status:              s.Status,
 			LastMessageAt:       s.LastMessageAt,
 			UnreadAdminCount:    s.UnreadAdminCount,
 			CreatedAt:           s.CreatedAt,
-			UserID:              s.UserPendaftaran.ID,
-			UserNama:            s.UserPendaftaran.Nama,
-			UserEmail:           s.UserPendaftaran.Email,
-			UserFoto:            s.UserPendaftaran.FotoProfil,
+			UserID:              s.User.ID,
+			UserNama:            s.User.Nama,
+			UserEmail:           s.User.Email,
+			UserFoto:            s.User.FotoProfil,
 			UserInstitusi:       pro.Institusi,
 			UserBidang:          pro.Bidang,
 			LastMessage:         pratinjau,
@@ -1323,9 +1323,13 @@ func AdminGetChatSessions(c *gin.Context) {
 			PerluJawaban:        petaTakTerjawab[s.ID],
 			IsPinnedAdmin:       s.IsPinnedAdmin,
 			DitandaiBelumDibaca: s.AdminMarkedUnread,
-			UserOnline:     online,
-			UserLastActive: s.UserPendaftaran.LastActiveAt,
-		})
+			UserOnline:          online,
+			UserLastActive:      s.User.LastActiveAt,
+		}
+		if meta, ok := teamByUser[s.User.ID]; ok {
+			resp.TeamMeta = meta
+		}
+		result = append(result, resp)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
@@ -1442,7 +1446,7 @@ func BukaSaranFAQ(c *gin.Context) {
 	}
 
 	var session models.ChatSession
-	if err := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	if err := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&session).Error; err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Sesi chat tidak ditemukan"})
 		return
@@ -1516,14 +1520,14 @@ func KirimFeedbackFAQ(c *gin.Context) {
 
 	var sesiID *uint
 	var session models.ChatSession
-	if err := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	if err := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&session).Error; err == nil {
 		sesiID = &session.ID
 	}
 
 	// Cari penilaian sebelumnya untuk pesan yang sama
 	var lama models.FaqFeedback
-	kueri := config.DB.Where("faq_id = ? AND user_pendaftaran_id = ?", faq.ID, userID)
+	kueri := config.DB.Where("faq_id = ? AND user_id = ?", faq.ID, userID)
 	if body.MessageID != nil {
 		kueri = kueri.Where("message_id = ?", *body.MessageID)
 	} else {
@@ -1562,12 +1566,12 @@ func KirimFeedbackFAQ(c *gin.Context) {
 	}
 
 	entri := models.FaqFeedback{
-		FaqID:             faq.ID,
-		SessionID:         sesiID,
-		MessageID:         body.MessageID,
-		UserPendaftaranID: &userID,
-		Membantu:          *body.Membantu,
-		Catatan:           catatan,
+		FaqID:     faq.ID,
+		SessionID: sesiID,
+		MessageID: body.MessageID,
+		UserID:    &userID,
+		Membantu:  *body.Membantu,
+		Catatan:   catatan,
 	}
 	if err := config.DB.Create(&entri).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "Gagal menyimpan penilaian"})
@@ -3275,7 +3279,7 @@ func AdminBalasPertanyaanFaq(c *gin.Context) {
 // ==============================================================================
 
 // Batas ukuran & jenis berkas yang boleh dikirim lewat chat.
-const maksUkuranLampiran = 5 * 1024 * 1024 // 5 MB
+const maksUkuranLampiran = 2 * 1024 * 1024 // 2 MB
 
 var extGambar = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
@@ -3312,14 +3316,9 @@ func simpanLampiran(c *gin.Context, sesiID uint) (*models.ChatMessage, error) {
 		return nil, fmt.Errorf("format tidak didukung. Gunakan JPG, PNG, WEBP, MP4, WEBM, MOV, PDF, DOC, DOCX, XLS, XLSX, atau ZIP")
 	}
 
-	// Video diberi kelonggaran karena 5MB terlalu ketat bahkan untuk rekaman
-	// beberapa detik dari ponsel.
 	batas := int64(maksUkuranLampiran)
-	if tipe == "video" {
-		batas = 20 * 1024 * 1024
-	}
 	if file.Size > batas {
-		return nil, fmt.Errorf("ukuran berkas maksimal %dMB", batas/1024/1024)
+		return nil, fmt.Errorf("ukuran berkas maksimal %d MB", batas/1024/1024)
 	}
 
 	// Validasi signature biner asli file untuk mencegah file berbahaya
@@ -3475,10 +3474,10 @@ func PesertaKirimLampiran(c *gin.Context) {
 	userID := uint(c.GetFloat64("user_id"))
 
 	var sesi models.ChatSession
-	if err := config.DB.Where("user_pendaftaran_id = ? AND status = 'open'", userID).
+	if err := config.DB.Where("user_id = ? AND status = 'open'", userID).
 		First(&sesi).Error; err != nil {
 		// Sesi dibuat otomatis bila peserta langsung mengirim berkas
-		sesi = models.ChatSession{UserPendaftaranID: userID, Status: "open"}
+		sesi = models.ChatSession{UserID: userID, Status: "open"}
 		if err := config.DB.Create(&sesi).Error; err != nil {
 			utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal membuat sesi chat")
 			return
@@ -3528,7 +3527,7 @@ func PesertaDenyut(c *gin.Context) {
 		c.Status(http.StatusUnauthorized)
 		return
 	}
-	config.DB.Model(&models.UserPendaftaran{}).
+	config.DB.Model(&models.User{}).
 		Where("id = ?", userID).
 		Update("last_active_at", time.Now())
 	c.Status(http.StatusNoContent)

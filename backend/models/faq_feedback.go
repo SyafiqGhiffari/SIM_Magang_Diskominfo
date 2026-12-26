@@ -12,9 +12,9 @@ type FaqFeedback struct {
 	FaqID uint `gorm:"not null;index;index:idx_feedback_faq_user,priority:1" json:"faq_id"`
 
 	// Konteks asal penilaian. Boleh kosong bila kelak dipakai di kanal lain.
-	SessionID         *uint `gorm:"index" json:"session_id"`
-	MessageID         *uint `gorm:"index" json:"message_id"`
-	UserPendaftaranID *uint `gorm:"index;index:idx_feedback_faq_user,priority:2" json:"user_pendaftaran_id"`
+	SessionID *uint `gorm:"index" json:"session_id"`
+	MessageID *uint `gorm:"index" json:"message_id"`
+	UserID    *uint `gorm:"index;index:idx_feedback_faq_user,priority:2" json:"user_id"`
 
 	// true = membantu, false = tidak membantu
 	Membantu bool `gorm:"not null" json:"membantu"`

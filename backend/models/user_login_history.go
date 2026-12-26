@@ -5,7 +5,7 @@ import "time"
 type UserLoginHistory struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
 	UserID    uint      `gorm:"index;not null" json:"user_id"`
-	UserType  string    `gorm:"type:varchar(20);default:'pendaftaran'" json:"user_type"` // "pendaftaran" | "manajemen"
+	UserType  string    `gorm:"type:varchar(20);default:'user'" json:"user_type"` // role / tipe sesi saat login
 	SessionID string    `gorm:"type:varchar(64)" json:"session_id"`
 	IPAddress string    `gorm:"type:varchar(45)" json:"ip_address"`
 	UserAgent string    `gorm:"type:text" json:"user_agent"`

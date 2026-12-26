@@ -45,11 +45,11 @@ func main() {
 
 	router := gin.Default()
 
-	// Batas maksimal ukuran total form-data (6 file x 10MB + field lain)
-	router.MaxMultipartMemory = 90 << 20
+	// Batas maksimal ukuran total form-data (termasuk multi-berkas saat revisi kelompok)
+	router.MaxMultipartMemory = 20 << 20
 
 	router.Use(func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 90<<20)
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 50<<20)
 		c.Next()
 	})
 

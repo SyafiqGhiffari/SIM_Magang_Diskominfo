@@ -80,8 +80,8 @@ func sinkronkanNotifikasiMentorIzin(mentorID uint) {
 	var izins []IzinMenunggu
 	config.DB.Table("pengajuan_izins pi").
 		Select("pi.id, pi.peserta_id, u.nama as nama_peserta, pi.jenis, pi.tanggal_mulai, pi.tanggal_selesai, pi.created_at").
-		Joins("JOIN user_manajemens u ON u.id = pi.peserta_id").
-		Joins("JOIN pendaftaran_magangs p ON p.akun_peserta_id = pi.peserta_id").
+		Joins("JOIN users u ON u.id = pi.peserta_id").
+		Joins("JOIN pendaftaran_magangs p ON p.user_id = pi.peserta_id").
 		Where("p.mentor_id = ? AND pi.status = 'menunggu'", mentorID).
 		Scan(&izins)
 
@@ -162,9 +162,9 @@ func sinkronkanNotifikasiMentorTugas(mentorID uint) {
 	var list []TugasMenunggu
 	config.DB.Table("pengumpulan_tugas pt").
 		Select("pt.id, pt.peserta_id, u.nama as nama_peserta, tm.id as tugas_id, tm.judul as judul_tugas, tm.tipe_tugas as tipe_tugas, pt.created_at").
-		Joins("JOIN user_manajemens u ON u.id = pt.peserta_id").
+		Joins("JOIN users u ON u.id = pt.peserta_id").
 		Joins("JOIN tugas_magangs tm ON tm.id = pt.tugas_id").
-		Where("(tm.mentor_id = ? OR pt.peserta_id IN (SELECT akun_peserta_id FROM pendaftaran_magangs WHERE mentor_id = ? AND status_pendaftaran = 'diterima')) AND pt.status = 'menunggu'", mentorID, mentorID).
+		Where("(tm.mentor_id = ? OR pt.peserta_id IN (SELECT user_id FROM pendaftaran_magangs WHERE mentor_id = ? AND status_pendaftaran = 'diterima')) AND pt.status = 'menunggu'", mentorID, mentorID).
 		Scan(&list)
 
 	for _, item := range list {
@@ -238,9 +238,9 @@ func sinkronkanNotifikasiMentorLaporan(mentorID uint) {
 
 	var list []LaporanMenunggu
 	config.DB.Table("pendaftaran_magangs p").
-		Select("p.id, p.akun_peserta_id, u.nama as nama_peserta, p.judul_laporan_akhir, p.updated_at as created_at").
-		Joins("JOIN user_manajemens u ON u.id = p.akun_peserta_id").
-		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.akun_peserta_id").
+		Select("p.id, p.user_id as akun_peserta_id, u.nama as nama_peserta, p.judul_laporan_akhir, p.updated_at as created_at").
+		Joins("JOIN users u ON u.id = p.user_id").
+		Joins("LEFT JOIN penilaian_magangs pn ON pn.peserta_id = p.user_id").
 		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima' AND p.file_laporan_akhir != '' AND (pn.laporan_akhir_disetujui IS NULL OR pn.laporan_akhir_disetujui = false)", mentorID).
 		Scan(&list)
 
@@ -275,7 +275,7 @@ func sinkronkanNotifikasiMentorLaporan(mentorID uint) {
 	config.DB.Exec(`
 		UPDATE notifikasis n
 		JOIN pendaftaran_magangs p ON p.id = n.ref_id
-		JOIN penilaian_magangs pn ON pn.peserta_id = p.akun_peserta_id
+		JOIN penilaian_magangs pn ON pn.peserta_id = p.user_id
 		SET n.dibaca_pada = NOW()
 		WHERE n.target_role = 'mentor'
 		  AND n.target_user_id = ?
@@ -301,7 +301,7 @@ func sinkronkanNotifikasiMentorLaporan(mentorID uint) {
 // dan memberikan notifikasi pengingat in-app (H-14, H-7, H-3) untuk mengunggah naskah Laporan Akhir magang.
 func sinkronkanNotifikasiPesertaLaporan(pesertaID uint) {
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ? AND status_pendaftaran = 'diterima'", pesertaID).
+	if err := config.DB.Where("user_id = ? AND status_pendaftaran = 'diterima'", pesertaID).
 		Order("id desc").First(&pendaftaran).Error; err != nil {
 		return
 	}
@@ -398,7 +398,7 @@ func sinkronkanNotifikasiPesertaPresensi(pesertaID uint) {
 
 	// Cek apakah peserta aktif
 	var pendaftaran models.PendaftaranMagang
-	if err := config.DB.Where("akun_peserta_id = ? AND status_pendaftaran = 'diterima'", pesertaID).
+	if err := config.DB.Where("user_id = ? AND status_pendaftaran = 'diterima'", pesertaID).
 		Order("id DESC").First(&pendaftaran).Error; err != nil {
 		return
 	}
@@ -693,7 +693,7 @@ func KirimNotifikasiTest(c *gin.Context) {
 		Prioritas:    "normal",
 		Judul:        input.Judul,
 		Pesan:        input.Pesan,
-		RefTabel:     "user_manajemens",
+		RefTabel:     "users",
 		RefID:        &uid,
 		UrlTujuan:    input.UrlTujuan,
 	}
@@ -704,4 +704,4 @@ func KirimNotifikasiTest(c *gin.Context) {
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Notifikasi uji coba berhasil dikirim", notif)
-}
+}

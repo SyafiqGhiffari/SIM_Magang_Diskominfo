@@ -138,6 +138,31 @@ func (k *KalenderKerja) DaftarHariKerja(dari, sampai string) []string {
 	return hasil
 }
 
+// HariKerjaBerikutnya mencari tanggal hari kerja efektif pertama setelah mulaiDariTanggal
+// (melewati Sabtu/Minggu dan hari libur kalender kerja Diskominfo).
+func (k *KalenderKerja) HariKerjaBerikutnya(mulaiDariTanggal string) string {
+	awal, err := ParseTanggal(mulaiDariTanggal)
+	if err != nil {
+		awal = SekarangWIB()
+	}
+
+	for offset := 1; offset <= 45; offset++ {
+		kandidat := awal.AddDate(0, 0, offset).Format("2006-01-02")
+		if k != nil && k.CekHari(kandidat).HariKerja {
+			return kandidat
+		}
+	}
+
+	// Fallback aman jika seluruh jam kerja belum dikonfigurasi: pilih Senin-Jumat pertama
+	for offset := 1; offset <= 7; offset++ {
+		t := awal.AddDate(0, 0, offset)
+		if t.Weekday() != time.Saturday && t.Weekday() != time.Sunday {
+			return t.Format("2006-01-02")
+		}
+	}
+	return awal.AddDate(0, 0, 1).Format("2006-01-02")
+}
+
 // keMenit mengubah "HH:MM" menjadi jumlah menit sejak 00:00.
 func keMenit(jam string) int {
 	t, err := time.Parse("15:04", jam)

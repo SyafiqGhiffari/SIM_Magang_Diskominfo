@@ -5,8 +5,8 @@ import "time"
 // ChatSession mewakili satu sesi percakapan antara satu peserta dengan admin
 type ChatSession struct {
 	ID                  uint       `gorm:"primaryKey" json:"id"`
-	UserPendaftaranID   uint       `gorm:"not null;index" json:"user_pendaftaran_id"`
-	UserPendaftaran     UserPendaftaran `gorm:"foreignKey:UserPendaftaranID" json:"-"`
+	UserID              uint       `gorm:"not null;index" json:"user_id"`
+	User                User       `gorm:"foreignKey:UserID" json:"-"`
 	Status              string     `gorm:"type:enum('open','closed');default:'open'" json:"status"`
 	LastMessageAt       *time.Time `json:"last_message_at"`
 	UnreadAdminCount    int        `gorm:"default:0" json:"unread_admin_count"`   // pesan peserta belum dibaca admin

@@ -16,7 +16,7 @@ func MagangAktifMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := uint(c.GetFloat64("user_id"))
 
-		var user models.UserManajemen
+		var user models.User
 		if err := config.DB.Select("id", "role", "status_magang").First(&user, userID).Error; err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"success": false,

@@ -175,7 +175,7 @@ func TutupHariPresensi(db *gorm.DB, kal *utils.KalenderKerja, peserta []utils.Pe
 
 			emailTarget := utils.EmailAktifPeserta(db, aCopy)
 			if emailTarget != "" {
-				var u models.UserManajemen
+				var u models.User
 				_ = db.Select("nama").First(&u, aCopy)
 				namaUser := u.Nama
 				if namaUser == "" {

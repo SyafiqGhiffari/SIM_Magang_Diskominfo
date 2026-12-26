@@ -11,7 +11,7 @@ type Notifikasi struct {
 	ID uint `gorm:"primaryKey" json:"id"`
 
 	// Sasaran notifikasi
-	TargetRole   string `gorm:"type:enum('admin','mentor','peserta');not null;index" json:"target_role"`
+	TargetRole   string `gorm:"type:enum('admin','mentor','peserta','pendaftar');not null;index" json:"target_role"`
 	TargetUserID *uint  `gorm:"index" json:"target_user_id"`
 
 	// Jenis notifikasi — dipakai untuk ikon di frontend & agregasi anti-spam.

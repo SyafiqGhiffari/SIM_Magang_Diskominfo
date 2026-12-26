@@ -9,8 +9,6 @@ package controllers
 
 import (
 	"net/http"
-	"strings"
-	"time"
 
 	"sim-magang-backend/config"
 	"sim-magang-backend/models"
@@ -29,7 +27,7 @@ type AssignBidangMentorInput struct {
 func AssignBidangMentor(c *gin.Context) {
 	id := c.Param("id")
 
-	var user models.UserManajemen
+	var user models.User
 	if err := config.DB.First(&user, id).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Akun tidak ditemukan")
 		return
@@ -56,10 +54,16 @@ func AssignBidangMentor(c *gin.Context) {
 
 // [HELPER VALIDATOR]
 // CekMentorMasihDipakai memvalidasi apakah seorang mentor masih memiliki peserta bimbingan
-// sebelum akunnya dihapus dari sistem oleh admin.
+// AKTIF sebelum akunnya dihapus dari sistem oleh admin (alumni tidak mencegah penghapusan).
 func CekMentorMasihDipakai(userID uint) (int64, []string) {
+	hariIni := utils.TanggalHariIni()
 	var pendaftaranList []models.PendaftaranMagang
-	config.DB.Where("mentor_id = ?", userID).Find(&pendaftaranList)
+	config.DB.Table("pendaftaran_magangs p").
+		Joins("LEFT JOIN users u ON u.id = p.user_id").
+		Where("p.mentor_id = ? AND p.status_pendaftaran = 'diterima'", userID).
+		Where(utils.FilterPendaftaranAktifSQL, hariIni).
+		Select("p.*").
+		Find(&pendaftaranList)
 
 	namaPeserta := make([]string, 0, len(pendaftaranList))
 	for _, p := range pendaftaranList {
@@ -74,7 +78,7 @@ func CekMentorMasihDipakai(userID uint) (int64, []string) {
 func GetPesertaBimbinganMentor(c *gin.Context) {
 	mentorID := c.Param("id")
 
-	var mentor models.UserManajemen
+	var mentor models.User
 	if err := config.DB.First(&mentor, mentorID).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusNotFound, "Mentor tidak ditemukan")
 		return
@@ -85,7 +89,7 @@ func GetPesertaBimbinganMentor(c *gin.Context) {
 	}
 
 	var pendaftaranList []models.PendaftaranMagang
-	if err := config.DB.Preload("AkunPeserta").Where("mentor_id = ?", mentor.ID).Find(&pendaftaranList).Error; err != nil {
+	if err := config.DB.Preload("User").Where("mentor_id = ? AND status_pendaftaran = 'diterima'", mentor.ID).Find(&pendaftaranList).Error; err != nil {
 		utils.ErrorResponse(c, http.StatusInternalServerError, "Gagal mengambil data peserta bimbingan")
 		return
 	}
@@ -98,14 +102,29 @@ func GetPesertaBimbinganMentor(c *gin.Context) {
 		TanggalMulai   string `json:"tanggal_mulai"`
 		TanggalSelesai string `json:"tanggal_selesai"`
 		StatusAkun     string `json:"status_akun"`
+		StatusMagang   string `json:"status_magang"`
 		FotoProfil     string `json:"foto_profil"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
+	hariIni := utils.TanggalHariIni()
 	result := make([]PesertaBimbinganResp, 0, len(pendaftaranList))
 	for _, p := range pendaftaranList {
 		institusi := p.AsalSekolah
 		if p.KategoriPendaftar == "mahasiswa" {
 			institusi = p.AsalKampus
+		}
+
+		statusAkun := "aktif"
+		statusMagang := "aktif"
+		fotoProfil := p.FilePasFoto
+		if p.User.ID > 0 {
+			statusAkun = p.User.StatusAkun
+			statusMagang = p.User.StatusMagang
+			if p.User.FotoProfil != "" {
+				fotoProfil = p.User.FotoProfil
+			}
 		}
 
 		resp := PesertaBimbinganResp{
@@ -115,10 +134,16 @@ func GetPesertaBimbinganMentor(c *gin.Context) {
 			PosisiBidang:   p.PosisiBidang,
 			TanggalMulai:   p.TanggalMulai,
 			TanggalSelesai: p.TanggalSelesai,
+			StatusAkun:     statusAkun,
+			StatusMagang:   utils.StatusMagangEfektif(p.TanggalSelesai, statusAkun, statusMagang, hariIni),
+			FotoProfil:     fotoProfil,
 		}
-		if p.AkunPeserta != nil {
-			resp.StatusAkun = p.AkunPeserta.StatusAkun
-			resp.FotoProfil = p.AkunPeserta.FotoProfil
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			resp.TeamMeta = meta
+		} else if uid := p.GetUserID(); uid > 0 {
+			if meta, ok := teamByUser[uid]; ok {
+				resp.TeamMeta = meta
+			}
 		}
 		result = append(result, resp)
 	}
@@ -137,7 +162,7 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 	}
 
 	var pendaftaranList []models.PendaftaranMagang
-	if err := config.DB.Preload("AkunPeserta").
+	if err := config.DB.Preload("User").
 		Where("mentor_id = ? AND status_pendaftaran = 'diterima'", mentorID).
 		Order("id DESC").
 		Find(&pendaftaranList).Error; err != nil {
@@ -199,8 +224,10 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 		TanggalPenilaian    *string            `json:"tanggal_penilaian"`
 		StatusPenilaian     string             `json:"status_penilaian"`
 		TugasTerakhir       *TugasTerakhirInfo `json:"tugas_terakhir"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	result := make([]PesertaBimbinganDetailResp, 0, len(pendaftaranList))
 
 	for _, p := range pendaftaranList {
@@ -215,9 +242,10 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 			nimNisn = p.NpmNim
 		}
 
+		pesertaUID := p.GetUserID()
 		resp := PesertaBimbinganDetailResp{
 			ID:                p.ID,
-			AkunPesertaID:     p.AkunPesertaID,
+			AkunPesertaID:     &pesertaUID,
 			NamaLengkap:       p.NamaLengkap,
 			Email:             p.Email,
 			NomorHP:           p.NomorHP,
@@ -242,23 +270,24 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 			StatusPenilaian:   "belum_dinilai",
 		}
 
-		if p.AkunPeserta != nil {
-			resp.StatusAkun = p.AkunPeserta.StatusAkun
-			resp.StatusMagang = p.AkunPeserta.StatusMagang
-			resp.FotoProfil = p.AkunPeserta.FotoProfil
+		if p.User.ID > 0 {
+			pesertaUserID := p.User.ID
+			resp.StatusAkun = p.User.StatusAkun
+			resp.StatusMagang = p.User.StatusMagang
+			resp.FotoProfil = p.User.FotoProfil
 			if resp.FotoProfil == "" {
 				resp.FotoProfil = p.FilePasFoto
 			}
-			if p.AkunPeserta.Email != "" {
-				resp.Email = p.AkunPeserta.Email
+			if p.User.Email != "" {
+				resp.Email = p.User.Email
 			}
-			if p.AkunPeserta.NoHp != "" {
-				resp.NomorHP = p.AkunPeserta.NoHp
+			if p.User.NoHp != "" {
+				resp.NomorHP = p.User.NoHp
 			}
 
 			// Hitung Presensi Stats
 			var presensiList []models.Presensi
-			config.DB.Where("peserta_id = ?", p.AkunPeserta.ID).Find(&presensiList)
+			config.DB.Where("peserta_id = ?", pesertaUserID).Find(&presensiList)
 			stats := PresensiStats{TotalHari: len(presensiList)}
 			for _, pr := range presensiList {
 				switch pr.Status {
@@ -282,7 +311,7 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 
 			// Ambil Data Penilaian
 			var pen models.PenilaianMagang
-			if err := config.DB.Where("peserta_id = ?", p.AkunPeserta.ID).First(&pen).Error; err == nil {
+			if err := config.DB.Where("peserta_id = ?", pesertaUserID).First(&pen).Error; err == nil {
 				valAngka := pen.NilaiAkhirAngka
 				valIndeks := pen.IndeksNilaiAkhir
 				valPredikat := pen.PredikatAkhir
@@ -308,38 +337,49 @@ func GetPesertaBimbinganSaya(c *gin.Context) {
 			}
 
 			// Ambil Data Tugas Terakhir
-			var latestTugas []models.TugasMagang
-			if errT := config.DB.Where("(mentor_id = ? AND (peserta_id = ? OR peserta_id IS NULL))", mentorID, p.AkunPeserta.ID).
+			var allTugas []models.TugasMagang
+			if errT := config.DB.Where("(mentor_id = ? AND (peserta_id = ? OR peserta_id IS NULL))", mentorID, pesertaUserID).
 				Order("id DESC").
-				Limit(1).
-				Find(&latestTugas).Error; errT == nil && len(latestTugas) > 0 {
-				t := latestTugas[0]
-				deadlineStr := ""
-				if t.TenggatWaktu != nil {
-					deadlineStr = t.TenggatWaktu.Format("2006-01-02 15:04:05")
+				Find(&allTugas).Error; errT == nil {
+				for _, t := range allTugas {
+					// Jika bukan tugas spesifik peserta ini, cek apakah berlaku untuk peserta berdasarkan tanggal mulai
+					if t.PesertaID == nil && !IsPesertaTargetTugas(p.TanggalMulai, t) {
+						// Jika peserta tidak pernah mengumpulkan tugas ini, lewati (karena bukan kewajibannya)
+						var countP int64
+						config.DB.Model(&models.PengumpulanTugas{}).Where("tugas_id = ? AND peserta_id = ?", t.ID, pesertaUserID).Count(&countP)
+						if countP == 0 {
+							continue
+						}
+					}
+
+					deadlineStr := ""
+					if t.TenggatWaktu != nil {
+						deadlineStr = t.TenggatWaktu.Format("2006-01-02 15:04:05")
+					}
+					info := TugasTerakhirInfo{
+						JudulTugas:   t.Judul,
+						StatusTugas:  "belum_dikumpulkan",
+						TenggatWaktu: deadlineStr,
+					}
+					var pengumpulan models.PengumpulanTugas
+					if errP := config.DB.Where("tugas_id = ? AND peserta_id = ?", t.ID, pesertaUserID).First(&pengumpulan).Error; errP == nil {
+						info.StatusTugas = pengumpulan.Status
+						info.NilaiTugas = pengumpulan.Nilai
+					}
+					resp.TugasTerakhir = &info
+					break
 				}
-				info := TugasTerakhirInfo{
-					JudulTugas:   t.Judul,
-					StatusTugas:  "belum_dikumpulkan",
-					TenggatWaktu: deadlineStr,
-				}
-				var pengumpulan models.PengumpulanTugas
-				if errP := config.DB.Where("tugas_id = ? AND peserta_id = ?", t.ID, p.AkunPeserta.ID).First(&pengumpulan).Error; errP == nil {
-					info.StatusTugas = pengumpulan.Status
-					info.NilaiTugas = pengumpulan.Nilai
-				}
-				resp.TugasTerakhir = &info
 			}
 		} else {
 			resp.FotoProfil = p.FilePasFoto
 		}
 
-		if p.TanggalSelesai != "" {
-			datePart := strings.Split(p.TanggalSelesai, "T")[0]
-			if tSelesai, err := time.Parse("2006-01-02", datePart); err == nil {
-				if time.Now().Truncate(24 * time.Hour).After(tSelesai) {
-					resp.StatusMagang = "selesai"
-				}
+		resp.StatusMagang = utils.StatusMagangEfektif(p.TanggalSelesai, resp.StatusAkun, resp.StatusMagang, utils.TanggalHariIni())
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			resp.TeamMeta = meta
+		} else if pesertaUID > 0 {
+			if meta, ok := teamByUser[pesertaUID]; ok {
+				resp.TeamMeta = meta
 			}
 		}
 

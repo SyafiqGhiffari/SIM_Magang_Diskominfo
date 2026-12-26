@@ -55,8 +55,8 @@ func simpanFileMateri(c *gin.Context, file *multipart.FileHeader, mentorID uint)
 		return "", errors.New("format berkas tidak didukung (harus PDF, PPT, DOC, XLS, ZIP, atau Gambar)")
 	}
 
-	if file.Size > 25*1024*1024 {
-		return "", errors.New("ukuran berkas materi maksimal 25 MB")
+	if file.Size > 2*1024*1024 {
+		return "", errors.New("ukuran berkas materi maksimal 2 MB")
 	}
 
 	uploadDir := filepath.Join("uploads", "materi-pembelajaran", utils.SekarangWIB().Format("2006-01"))
@@ -106,17 +106,17 @@ func GetMateriMentor(c *gin.Context) {
 	}
 	if len(allMateriUserIDs) > 0 {
 		var pendaftaransFoto []struct {
-			AkunPesertaID uint   `gorm:"column:akun_peserta_id"`
-			FilePasFoto   string `gorm:"column:file_pas_foto"`
+			UserID      uint   `gorm:"column:user_id"`
+			FilePasFoto string `gorm:"column:file_pas_foto"`
 		}
 		config.DB.Model(&models.PendaftaranMagang{}).
-			Select("akun_peserta_id, file_pas_foto").
-			Where("akun_peserta_id IN ? AND file_pas_foto != ''", allMateriUserIDs).
+			Select("user_id, file_pas_foto").
+			Where("user_id IN ? AND file_pas_foto != ''", allMateriUserIDs).
 			Scan(&pendaftaransFoto)
 
 		fotoMap := make(map[uint]string)
 		for _, pf := range pendaftaransFoto {
-			fotoMap[pf.AkunPesertaID] = pf.FilePasFoto
+			fotoMap[pf.UserID] = pf.FilePasFoto
 		}
 
 		for i := range materiList {
@@ -291,8 +291,8 @@ func CreateKategoriMateri(c *gin.Context) {
 
 	// Cek apakah kategori sudah pernah dibuat oleh mentor ini
 	var existing models.KategoriMateri
-	if err := config.DB.Where("mentor_id = ? AND LOWER(nama) = LOWER(?)", mentorID, strings.ToLower(namaTrimmed)).First(&existing).Error; err == nil {
-		utils.SuccessResponse(c, http.StatusOK, "Kategori materi sudah tersedia", existing)
+	if err := config.DB.Where("mentor_id = ? AND LOWER(TRIM(nama)) = LOWER(?)", mentorID, strings.ToLower(namaTrimmed)).First(&existing).Error; err == nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Kategori '%s' sudah ada. Silakan gunakan nama lain.", existing.Nama))
 		return
 	}
 
@@ -350,8 +350,8 @@ func UpdateKategoriMateri(c *gin.Context) {
 
 	// Cek apakah nama baru sudah digunakan oleh kategori lain milik mentor ini
 	var duplicate models.KategoriMateri
-	if err := config.DB.Where("mentor_id = ? AND LOWER(nama) = LOWER(?) AND id <> ?", mentorID, strings.ToLower(namaTrimmed), katID).First(&duplicate).Error; err == nil {
-		utils.ErrorResponse(c, http.StatusBadRequest, "Nama kategori tersebut sudah digunakan")
+	if err := config.DB.Where("mentor_id = ? AND LOWER(TRIM(nama)) = LOWER(?) AND id <> ?", mentorID, strings.ToLower(namaTrimmed), katID).First(&duplicate).Error; err == nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Kategori '%s' sudah ada. Silakan gunakan nama lain.", duplicate.Nama))
 		return
 	}
 
@@ -430,8 +430,9 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 	}
 
 	var pendaftaranList []models.PendaftaranMagang
-	err := config.DB.Preload("AkunPeserta").
-		Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mentorID).
+	err := config.DB.Preload("User").
+		Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+		Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mentorID).
 		Order("nama_lengkap asc").
 		Find(&pendaftaranList).Error
 
@@ -441,7 +442,7 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 	}
 
 	type PesertaItem struct {
-		ID                uint   `json:"id"` // akun_peserta_id
+		ID                uint   `json:"id"` // user_id peserta
 		PendaftaranID     uint   `json:"pendaftaran_id"`
 		Nama              string `json:"nama"`
 		Email             string `json:"email"`
@@ -449,20 +450,23 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 		Institusi         string `json:"institusi"`
 		PosisiBidang      string `json:"posisi_bidang"`
 		FotoProfil        string `json:"foto_profil"`
+		utils.TeamMeta
 	}
 
+	teamByUser, teamByPendaftaran := utils.BuildTeamMetaLookup(config.DB)
 	var hasil []PesertaItem
 	sudahAda := make(map[uint]bool)
 	now := time.Now().Truncate(24 * time.Hour)
 
 	for _, p := range pendaftaranList {
-		if p.AkunPesertaID == nil || sudahAda[*p.AkunPesertaID] {
+		uid := p.GetUserID()
+		if uid == 0 || sudahAda[uid] {
 			continue
 		}
 
 		// Jangan tampilkan peserta yang sudah selesai magang atau akun nonaktif
-		if p.AkunPeserta != nil {
-			if p.AkunPeserta.StatusMagang == "selesai" || p.AkunPeserta.StatusAkun != "aktif" {
+		if p.User.ID > 0 {
+			if p.User.StatusMagang == "selesai" || p.User.StatusAkun != "aktif" {
 				continue
 			}
 		}
@@ -475,11 +479,11 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 			}
 		}
 
-		sudahAda[*p.AkunPesertaID] = true
+		sudahAda[uid] = true
 
 		foto := ""
-		if p.AkunPeserta != nil && p.AkunPeserta.FotoProfil != "" {
-			foto = p.AkunPeserta.FotoProfil
+		if p.User.ID > 0 && p.User.FotoProfil != "" {
+			foto = p.User.FotoProfil
 		} else if p.FilePasFoto != "" {
 			foto = p.FilePasFoto
 		}
@@ -489,8 +493,8 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 			institusi = p.AsalSekolah
 		}
 
-		hasil = append(hasil, PesertaItem{
-			ID:                *p.AkunPesertaID,
+		item := PesertaItem{
+			ID:                uid,
 			PendaftaranID:     p.ID,
 			Nama:              p.NamaLengkap,
 			Email:             p.Email,
@@ -498,7 +502,13 @@ func GetPesertaBimbinganUntukMateri(c *gin.Context) {
 			Institusi:         institusi,
 			PosisiBidang:      p.PosisiBidang,
 			FotoProfil:        foto,
-		})
+		}
+		if meta, ok := teamByPendaftaran[p.ID]; ok {
+			item.TeamMeta = meta
+		} else if meta, ok := teamByUser[uid]; ok {
+			item.TeamMeta = meta
+		}
+		hasil = append(hasil, item)
 	}
 
 	utils.SuccessResponse(c, http.StatusOK, "Daftar peserta bimbingan berhasil diambil", hasil)
@@ -588,7 +598,7 @@ func CreateMateriMentor(c *gin.Context) {
 	// Jika target peserta spesifik, hubungkan relasi many-to-many
 	var targetUserIDs []uint
 	if targetPeserta == "spesifik" && len(pesertaIDsRaw) > 0 {
-		var pesertaList []models.UserManajemen
+		var pesertaList []models.User
 		for _, rawID := range pesertaIDsRaw {
 			idTrim := strings.TrimSpace(rawID)
 			if idTrim == "" {
@@ -610,18 +620,18 @@ func CreateMateriMentor(c *gin.Context) {
 		hariIni := utils.TanggalHariIni()
 		var pendaftarans []models.PendaftaranMagang
 		q := config.DB.
-			Joins("JOIN user_manajemens u ON u.id = pendaftaran_magangs.akun_peserta_id").
-			Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND pendaftaran_magangs.akun_peserta_id IS NOT NULL", mentorID).
+			Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+			Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mentorID).
 			Where("u.status_magang = 'aktif' AND u.status_akun = 'aktif'").
 			Where("pendaftaran_magangs.tanggal_selesai IS NULL OR DATE(pendaftaran_magangs.tanggal_selesai) >= ?", hariIni)
 
 		if targetJenjang != "" && targetJenjang != "semua" {
 			q = q.Where("LOWER(pendaftaran_magangs.kategori_pendaftar) = ?", strings.ToLower(targetJenjang))
 		}
-		q.Select("pendaftaran_magangs.akun_peserta_id").Find(&pendaftarans)
+		q.Select("pendaftaran_magangs.user_id").Find(&pendaftarans)
 		for _, p := range pendaftarans {
-			if p.AkunPesertaID != nil {
-				targetUserIDs = append(targetUserIDs, *p.AkunPesertaID)
+			if uid := p.GetUserID(); uid > 0 {
+				targetUserIDs = append(targetUserIDs, uid)
 			}
 		}
 	}
@@ -747,7 +757,7 @@ func UpdateMateriMentor(c *gin.Context) {
 			}
 		}
 
-		var pesertaList []models.UserManajemen
+		var pesertaList []models.User
 		if len(targetUserIDs) > 0 {
 			config.DB.Where("id IN ?", targetUserIDs).Find(&pesertaList)
 		}
@@ -765,15 +775,20 @@ func UpdateMateriMentor(c *gin.Context) {
 		if targetP == "spesifik" && len(specificIDs) > 0 {
 			recipientUserIDs = specificIDs
 		} else {
+			hariIni := utils.TanggalHariIni()
 			var pendaftarans []models.PendaftaranMagang
-			q := config.DB.Where("mentor_id = ? AND status_pendaftaran = 'diterima' AND akun_peserta_id IS NOT NULL", mntrID)
+			q := config.DB.
+				Joins("JOIN users u ON u.id = pendaftaran_magangs.user_id").
+				Where("pendaftaran_magangs.mentor_id = ? AND pendaftaran_magangs.status_pendaftaran = 'diterima' AND u.role = 'peserta'", mntrID).
+				Where("u.status_magang = 'aktif' AND u.status_akun = 'aktif'").
+				Where("pendaftaran_magangs.tanggal_selesai IS NULL OR DATE(pendaftaran_magangs.tanggal_selesai) >= ?", hariIni)
 			if targetJ != "" && targetJ != "semua" {
-				q = q.Where("kategori_pendaftar = ?", targetJ)
+				q = q.Where("pendaftaran_magangs.kategori_pendaftar = ?", targetJ)
 			}
 			q.Find(&pendaftarans)
 			for _, p := range pendaftarans {
-				if p.AkunPesertaID != nil {
-					recipientUserIDs = append(recipientUserIDs, *p.AkunPesertaID)
+				if uid := p.GetUserID(); uid > 0 {
+					recipientUserIDs = append(recipientUserIDs, uid)
 				}
 			}
 		}
@@ -852,7 +867,7 @@ func GetMateriPeserta(c *gin.Context) {
 	}
 
 	var pendaftaran models.PendaftaranMagang
-	config.DB.Where("akun_peserta_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
+	config.DB.Where("user_id = ?", pesertaID).Order("id desc").First(&pendaftaran)
 
 	bidang := pendaftaran.PosisiBidang
 
@@ -862,11 +877,11 @@ func GetMateriPeserta(c *gin.Context) {
 	jenjang := pendaftaran.KategoriPendaftar
 	if pendaftaran.MentorID != nil {
 		q = q.Where(
-			"(mentor_id = ? AND ((target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR id IN (SELECT materi_id FROM materi_peserta_akses WHERE peserta_id = ?))) OR (dibuat_oleh_id IN (SELECT id FROM user_manajemens WHERE role = 'admin'))",
+			"(mentor_id = ? AND ((target_peserta = 'semua_bimbingan' AND (target_jenjang = 'semua' OR target_jenjang = ? OR target_jenjang IS NULL OR target_jenjang = '')) OR id IN (SELECT materi_id FROM materi_peserta_akses WHERE peserta_id = ?))) OR (dibuat_oleh_id IN (SELECT id FROM users WHERE role = 'admin'))",
 			*pendaftaran.MentorID, jenjang, pesertaID,
 		)
 	} else {
-		q = q.Where("dibuat_oleh_id IN (SELECT id FROM user_manajemens WHERE role = 'admin')")
+		q = q.Where("dibuat_oleh_id IN (SELECT id FROM users WHERE role = 'admin')")
 	}
 
 	if bidang != "" {

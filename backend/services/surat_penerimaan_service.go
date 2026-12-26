@@ -53,7 +53,12 @@ func DataSuratDariModel(s *models.SuratPenerimaan) DataSurat {
 		InstitusiTujuan:       s.InstitusiTujuan,
 		KotaTujuan:            s.KotaTujuan,
 		NomorSuratPengantar:   s.NomorSuratPengantar,
-		TanggalSuratPengantar: s.TanggalSuratPengantar,
+		TanggalSuratPengantar: func() string {
+			if s.TanggalSuratPengantar != nil {
+				return *s.TanggalSuratPengantar
+			}
+			return ""
+		}(),
 		Nama:                  s.SnapshotNama,
 		NomorInduk:            s.SnapshotNomorInduk,
 		LabelInduk:            s.SnapshotLabelInduk,

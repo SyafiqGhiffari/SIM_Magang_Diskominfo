@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"sim-magang-backend/models"
@@ -50,6 +51,39 @@ func BersihkanBerkasSampah(db *gorm.DB) (int, int64, error) {
 			}
 			return nil
 		})
+	}
+
+	// 3. Bersihkan draf pendaftaran kelompok yang mangkrak > 7 hari beserta berkasnya
+	ambangDraft := time.Now().AddDate(0, 0, -7)
+	var draftUsang []models.KelompokPendaftaran
+	if err := db.Preload("Anggota").
+		Where("status_kelompok = 'draft' AND updated_at < ?", ambangDraft).
+		Find(&draftUsang).Error; err == nil {
+		for _, k := range draftUsang {
+			hapusBerkas := func(relPath string) {
+				relPath = strings.TrimSpace(relPath)
+				if relPath == "" {
+					return
+				}
+				jalur := filepath.FromSlash(strings.TrimPrefix(relPath, "/"))
+				if info, err := os.Stat(jalur); err == nil && !info.IsDir() {
+					totalBytes += info.Size()
+					if os.Remove(jalur) == nil {
+						totalHapus++
+					}
+				}
+			}
+			hapusBerkas(k.FileSuratPengantar)
+			hapusBerkas(k.FileProposalMagang)
+			for _, a := range k.Anggota {
+				hapusBerkas(a.FileCV)
+				hapusBerkas(a.FileTranskrip)
+				hapusBerkas(a.FilePortofolio)
+				hapusBerkas(a.FilePasFoto)
+			}
+			_ = db.Where("kelompok_id = ? AND status_pendaftaran = 'draft'", k.ID).Delete(&models.PendaftaranMagang{}).Error
+			_ = db.Delete(&k).Error
+		}
 	}
 
 	if totalHapus > 0 {

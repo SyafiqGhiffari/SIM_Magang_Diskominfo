@@ -1,7 +1,9 @@
 package utils
 
 import (
+	crand "crypto/rand"
 	"errors"
+	"math/big"
 	"regexp"
 )
 
@@ -32,4 +34,55 @@ func ValidatePasswordStrength(password string) error {
 	}
 
 	return nil
+}
+
+// GenerateStrongRandomPassword menghasilkan kata sandi acak yang aman secara kriptografis
+// dan memenuhi seluruh aturan ValidatePasswordStrength.
+func GenerateStrongRandomPassword(length int) (string, error) {
+	if length < 10 {
+		length = 10
+	}
+
+	upper := "ABCDEFGHJKLMNPQRSTUVWXYZ"
+	lower := "abcdefghijkmnpqrstuvwxyz"
+	digits := "23456789"
+	symbols := "!@#$%&*"
+	all := upper + lower + digits + symbols
+
+	pick := func(charset string) (byte, error) {
+		n, err := crand.Int(crand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return 0, err
+		}
+		return charset[n.Int64()], nil
+	}
+
+	buf := make([]byte, length)
+	requiredSets := []string{upper, lower, digits, symbols}
+	for i, set := range requiredSets {
+		ch, err := pick(set)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	for i := len(requiredSets); i < length; i++ {
+		ch, err := pick(all)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+
+	// Fisher-Yates shuffle dengan crypto/rand
+	for i := length - 1; i > 0; i-- {
+		jBig, err := crand.Int(crand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", err
+		}
+		j := int(jBig.Int64())
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+
+	return string(buf), nil
 }
